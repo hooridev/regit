@@ -24,7 +24,7 @@ boolean isBare = opened.isBare();
 
 ### Reading Git Config & Identity
 
-Read effective configuration values across global (`$XDG_CONFIG_HOME/git/config`, `~/.gitconfig`), repository, and worktree config (`config.worktree` when `extensions.worktreeConfig` is enabled), or resolve the configured `user.name` and `user.email` into an `Identity`:
+Read effective configuration values across global (`$XDG_CONFIG_HOME/git/config`, `~/.gitconfig`), repository, and worktree config (`config.worktree` when `extensions.worktreeConfig` is enabled), or resolve the configured `user.name` and `user.email` into an `Identity`. `[include]` and `[includeIf]` (`gitdir:`, `gitdir/i:`, and `onbranch:`) directives are followed; other conditions are skipped. System config and `GIT_CONFIG_*` environment variables are not read, and a repository whose own `config` uses includes is still refused when opened:
 
 ```java title="ConfigIdentity.java"
 // Resolve user.name and user.email (empty if either is unset or blank)

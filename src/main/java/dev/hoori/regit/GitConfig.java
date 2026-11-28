@@ -15,6 +15,8 @@ final class GitConfig {
 
     record Upstream(String remote, String branch) {}
 
+    private static final int MAX_INCLUDE_DEPTH = 10;
+
     private GitConfig() {}
 
     static Optional<String> get(Layout layout, String key, Map<String, String> env) throws IOException {
@@ -29,17 +31,20 @@ final class GitConfig {
         String subsection = firstDot == lastDot ? null : key.substring(firstDot + 1, lastDot);
         String name = key.substring(lastDot + 1);
 
+        var ctx = new IncludeContext(layout, env.get("HOME"));
         Optional<String> found = null;
         for (Path global : globalFiles(env)) {
-            Optional<String> v = lookup(parse(global), section, subsection, name);
+            Optional<String> v = lookupFile(global, section, subsection, name, ctx, 0);
             if (v != null) found = v;
         }
-        List<Section> common = parse(layout.common().resolve("config"));
-        Optional<String> localValue = lookup(common, section, subsection, name);
+        Path commonConfig = layout.common().resolve("config");
+        List<Section> common = parse(commonConfig);
+        Optional<String> localValue = lookupSections(commonConfig, common, section, subsection, name, ctx, 0);
         if (localValue != null) found = localValue;
-        Optional<String> worktreeConfig = lookup(common, "extensions", null, "worktreeConfig");
+        Optional<String> worktreeConfig = lookupDirect(common, "extensions", null, "worktreeConfig");
         if (worktreeConfig != null && isTrue(worktreeConfig.orElse("true"))) {
-            Optional<String> worktreeValue = lookup(parse(layout.admin().resolve("config.worktree")), section, subsection, name);
+            Optional<String> worktreeValue = lookupFile(
+                    layout.admin().resolve("config.worktree"), section, subsection, name, ctx, 0);
             if (worktreeValue != null) found = worktreeValue;
         }
         // a valueless entry reads as "" like `git config <key>`
@@ -61,7 +66,7 @@ final class GitConfig {
         return files;
     }
 
-    private static Optional<String> lookup(List<Section> sections, String type, String subsection, String key) {
+    private static Optional<String> lookupDirect(List<Section> sections, String type, String subsection, String key) {
         Optional<String> found = null;
         for (Section s : sections) {
             if (s.matches(type, subsection)) {
@@ -70,6 +75,154 @@ final class GitConfig {
             }
         }
         return found;
+    }
+
+    private static Optional<String> lookupFile(Path file, String type, String subsection, String key,
+                                               IncludeContext ctx, int depth) throws IOException {
+        return lookupSections(file, parse(file), type, subsection, key, ctx, depth);
+    }
+
+    private static Optional<String> lookupSections(Path file, List<Section> sections, String type, String subsection,
+                                                   String key, IncludeContext ctx, int depth) throws IOException {
+        Optional<String> found = null;
+        for (Section s : sections) {
+            if (s.matches(type, subsection)) {
+                Optional<String> v = entry(s, key);
+                if (v != null) found = v;
+            }
+            if (isActiveInclude(s, file, ctx)) {
+                for (Optional<String> rawPath : entries(s, "path")) {
+                    Path target = rawPath.isEmpty() ? null : resolveIncludePath(file, rawPath.get(), ctx.home);
+                    if (target == null || !Files.exists(target)) continue; // Git skips a missing file before counting depth
+                    if (depth >= MAX_INCLUDE_DEPTH) {
+                        throw new IOException("Exceeded maximum include depth (" + MAX_INCLUDE_DEPTH + ") while including " + target);
+                    }
+                    Optional<String> v = lookupFile(target, type, subsection, key, ctx, depth + 1);
+                    if (v != null) found = v;
+                }
+            }
+        }
+        return found;
+    }
+
+    private static final class IncludeContext {
+        final Layout layout;
+        final String home;
+        private List<String> gitDirs;
+        private Optional<String> branch;
+
+        IncludeContext(Layout layout, String home) {
+            this.layout = layout;
+            this.home = home;
+        }
+
+        List<String> gitDirs() {
+            if (gitDirs == null) {
+                var dirs = new ArrayList<String>(2);
+                String admin = stripTrailingSlash(toSlash(layout.admin().toAbsolutePath().normalize().toString()));
+                dirs.add(admin);
+                try {
+                    String real = stripTrailingSlash(toSlash(layout.admin().toRealPath().toString()));
+                    if (!real.equals(admin)) dirs.add(real);
+                } catch (IOException ignored) {}
+                gitDirs = dirs;
+            }
+            return gitDirs;
+        }
+
+        Optional<String> branch() throws IOException {
+            if (branch == null) {
+                branch = Files.isRegularFile(layout.head()) ? layout.currentBranchOptional() : Optional.empty();
+            }
+            return branch;
+        }
+    }
+
+    private static boolean isActiveInclude(Section section, Path includingFile, IncludeContext ctx) throws IOException {
+        if (section.type().equalsIgnoreCase("include")) return section.subsection() == null;
+        if (!section.type().equalsIgnoreCase("includeIf") || section.subsection() == null) return false;
+        String cond = section.subsection();
+        if (cond.startsWith("gitdir:")) return matchesGitdir(cond.substring(7), false, includingFile, ctx);
+        if (cond.startsWith("gitdir/i:")) return matchesGitdir(cond.substring(9), true, includingFile, ctx);
+        if (cond.startsWith("onbranch:")) return matchesOnbranch(cond.substring(9), ctx);
+        return false;
+    }
+
+    /** Git's include_by_gitdir: {@code ./} is the real directory of the including file, compared literally. */
+    private static boolean matchesGitdir(String pattern, boolean ignoreCase, Path includingFile, IncludeContext ctx) {
+        if (pattern.isEmpty()) return false;
+        int prefix = 0;
+        if (pattern.startsWith("~/")) {
+            if (ctx.home == null || ctx.home.isEmpty()) return false;
+            String home;
+            try { home = toSlash(Path.of(ctx.home).toRealPath().toString()); } // Git expands ~ to the real home here
+            catch (IOException e) { home = toSlash(ctx.home); }
+            home = stripTrailingSlash(home);
+            pattern = (home.equals("/") ? "" : home) + pattern.substring(1);
+        } else if (pattern.startsWith("./")) {
+            String dir;
+            try { dir = toSlash(includingFile.toRealPath().getParent().toString()); }
+            catch (IOException e) { return false; }
+            if (!dir.endsWith("/")) dir += "/";
+            prefix = dir.length();
+            pattern = dir + pattern.substring(2);
+        } else if (!pattern.startsWith("/") && !(pattern.length() >= 2 && pattern.charAt(1) == ':')) {
+            pattern = "**/" + pattern;
+        }
+        if (pattern.endsWith("/")) pattern += "**";
+        String literal = pattern.substring(0, prefix);
+        for (String text : ctx.gitDirs()) {
+            if (text.length() < prefix) continue;
+            String head = text.substring(0, prefix);
+            if (!(ignoreCase ? asciiLower(head).equals(asciiLower(literal)) : head.equals(literal))) continue;
+            if (globMatches(pattern.substring(prefix), text.substring(prefix), ignoreCase)) return true;
+        }
+        return false;
+    }
+
+    private static boolean matchesOnbranch(String rawPattern, IncludeContext ctx) throws IOException {
+        Optional<String> branch = ctx.branch();
+        if (branch.isEmpty()) return false;
+        String glob = rawPattern.endsWith("/") ? rawPattern + "**" : rawPattern;
+        return globMatches(glob, branch.get(), false);
+    }
+
+    private static boolean globMatches(String pattern, String text, boolean ignoreCase) {
+        // shortcut: folds ASCII letters only, like Git; [[:upper:]] under gitdir/i: still matches upper case only.
+        if (ignoreCase) { pattern = asciiLower(pattern); text = asciiLower(text); }
+        return new IgnoreGlob(pattern).matches(text);
+    }
+
+    private static String asciiLower(String s) {
+        var out = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            out.append(c >= 'A' && c <= 'Z' ? (char) (c + 32) : c);
+        }
+        return out.toString();
+    }
+
+    private static Path resolveIncludePath(Path includingFile, String rawPath, String home) {
+        if (rawPath.isEmpty() || rawPath.equals("~")) return null;
+        if (rawPath.startsWith("~/")) {
+            if (home == null || home.isEmpty()) return null;
+            String base = stripTrailingSlash(home);
+            return Path.of(base.equals("/") ? rawPath.substring(1) : base + rawPath.substring(1));
+        }
+        Path target = Path.of(rawPath);
+        if (target.isAbsolute()) return target;
+        Path dir = includingFile.toAbsolutePath().getParent();
+        return dir == null ? target : dir.resolve(target);
+    }
+
+    private static String toSlash(String path) {
+        return path.replace('\\', '/');
+    }
+
+    private static String stripTrailingSlash(String path) {
+        int end = path.length();
+        while (end > 1 && path.charAt(end - 1) == '/') end--;
+        return path.substring(0, end);
     }
 
     private static boolean isTrue(String value) {
@@ -202,17 +355,16 @@ final class GitConfig {
         var sections = new ArrayList<Section>();
         if (!Files.exists(file)) return sections;
         Section current = null;
+        int cont = -1;
         for (String raw : Files.readAllLines(file)) {
+            if (cont >= 0) {
+                current.lines().add(raw);
+                cont = continuationState(raw, cont == 1);
+                continue;
+            }
             String stripped = raw.strip();
             if (stripped.startsWith("[")) {
-                int end = -1;
-                boolean quoted = false;
-                for (int i = 1; i < stripped.length() && end < 0; i++) {
-                    char c = stripped.charAt(i);
-                    if (quoted && c == '\\') i++;
-                    else if (c == '"') quoted = !quoted;
-                    else if (!quoted && c == ']') end = i;
-                }
+                int end = headerEnd(stripped);
                 if (end < 0) throw new IOException("Invalid Git config section: " + raw);
                 String header = stripped.substring(1, end).strip();
                 String type;
@@ -230,6 +382,9 @@ final class GitConfig {
                 lines.add(raw);
                 current = new Section(type, sub, lines);
                 sections.add(current);
+                String rest = stripped.substring(end + 1);
+                int eq = rest.indexOf('=');
+                if (eq >= 0) cont = continuationState(rest.substring(eq + 1), false);
             } else {
                 if (current == null) {
                     var lines = new ArrayList<String>();
@@ -239,9 +394,26 @@ final class GitConfig {
                 } else {
                     current.lines().add(raw);
                 }
+                if (!stripped.isEmpty() && !stripped.startsWith("#") && !stripped.startsWith(";")) {
+                    int eq = raw.indexOf('=');
+                    if (eq >= 0) cont = continuationState(raw.substring(eq + 1), false);
+                }
             }
         }
+        if (cont >= 0) current.lines().add(""); // end the value continued at EOF, so appended lines stay separate
         return sections;
+    }
+
+    /** Index of the {@code ]} closing a section header, honoring quotes; -1 when missing. */
+    private static int headerEnd(String stripped) {
+        boolean quoted = false;
+        for (int i = 1; i < stripped.length(); i++) {
+            char c = stripped.charAt(i);
+            if (quoted && c == '\\') i++;
+            else if (c == '"') quoted = !quoted;
+            else if (!quoted && c == ']') return i;
+        }
+        return -1;
     }
 
     private static String value(Section section, String key) {
@@ -251,45 +423,100 @@ final class GitConfig {
 
     /** Last entry for {@code key}: null when absent, empty for a valueless entry (Git's implicit boolean true). */
     private static Optional<String> entry(Section section, String key) {
-        Optional<String> found = null;
-        for (int i = 1; i < section.lines().size(); i++) {
-            String line = section.lines().get(i).strip();
-            if (line.isEmpty() || line.startsWith("#") || line.startsWith(";")) continue;
-            int eq = line.indexOf('=');
-            String k = (eq < 0 ? line : line.substring(0, eq)).strip();
-            if (!k.equalsIgnoreCase(key)) continue;
-            found = eq < 0 ? Optional.empty() : Optional.of(decode(line.substring(eq + 1).strip()));
-        }
-        return found;
+        var all = entries(section, key);
+        return all.isEmpty() ? null : all.getLast();
     }
 
-    /** Git value syntax: quotes group, backslash escapes, unquoted {@code #}/{@code ;} start a comment, unquoted trailing space is dropped. */
+    /** Every entry for {@code key} in file order, continuation lines joined; empty for a valueless entry. */
+    private static List<Optional<String>> entries(Section section, String key) {
+        var values = new ArrayList<Optional<String>>();
+        List<String> lines = section.lines();
+        for (int i = 0; i < lines.size(); i++) {
+            String raw = lines.get(i);
+            if (i == 0) { // Git also reads an entry on the header line: [include] path = x
+                if (section.type().isEmpty()) continue;
+                String header = raw.strip();
+                raw = header.substring(headerEnd(header) + 1);
+            }
+            String stripped = raw.strip();
+            if (stripped.isEmpty() || stripped.startsWith("#") || stripped.startsWith(";")) continue;
+            int eq = raw.indexOf('=');
+            boolean match = (eq < 0 ? raw : raw.substring(0, eq)).strip().equalsIgnoreCase(key);
+            if (eq < 0) {
+                if (match) values.add(Optional.empty());
+                continue;
+            }
+            StringBuilder joined = match ? new StringBuilder() : null;
+            i = readContinuation(lines, i, raw.substring(eq + 1), joined);
+            if (match) values.add(Optional.of(decode(joined.toString())));
+        }
+        return values;
+    }
+
+    /** Returns -1 if {@code s} ends without continuation, or 0/1 for continuing unquoted/quoted. */
+    private static int continuationState(String s, boolean quoted) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '"') quoted = !quoted;
+            else if (!quoted && (c == '#' || c == ';')) return -1;
+            else if (c == '\\') {
+                if (i == s.length() - 1) return quoted ? 1 : 0;
+                i++;
+            }
+        }
+        return -1;
+    }
+
+    /** Advances past any continuation lines of the entry at {@code start}, appending the raw joined value when {@code joined != null}. */
+    private static int readContinuation(List<String> lines, int start, String afterEq, StringBuilder joined) {
+        int i = start;
+        String part = afterEq;
+        boolean quoted = false;
+        while (true) {
+            int cont = continuationState(part, quoted);
+            if (cont < 0) {
+                if (joined != null) joined.append(part);
+                return i;
+            }
+            if (joined != null) joined.append(part).append('\n'); // decode drops the escaped newline
+            if (i + 1 >= lines.size()) return i;
+            part = lines.get(++i);
+            quoted = cont == 1;
+        }
+    }
+
+    /**
+     * Git value syntax (config.c parse_value): quotes group, backslash escapes, an escaped newline continues the line,
+     * unquoted {@code #}/{@code ;} start a comment, unquoted ASCII blanks become spaces, leading and trailing ones drop.
+     */
     private static String decode(String raw) {
         var out = new StringBuilder(raw.length());
         boolean quoted = false;
-        int keep = 0;
+        int space = 0;
         for (int i = 0; i < raw.length(); i++) {
             char c = raw.charAt(i);
-            if (c == '"') { quoted = !quoted; keep = out.length(); continue; }
+            if (!quoted && (c == ' ' || c == '\t' || c == '\r')) { if (!out.isEmpty()) space++; continue; }
             if (!quoted && (c == '#' || c == ';')) break;
+            out.repeat(' ', space);
+            space = 0;
+            if (c == '"') { quoted = !quoted; continue; }
             if (c == '\\' && i + 1 < raw.length()) {
                 char n = raw.charAt(++i);
                 // Git rejects other escapes; keeping them literal still reads URLs older regit wrote unescaped (C:\repos\x).
                 // shortcut: such legacy paths containing \n, \t or \b still decode, re-add the remote if one breaks.
                 switch (n) {
+                    case '\n' -> {}
                     case 'n' -> out.append('\n');
                     case 't' -> out.append('\t');
                     case 'b' -> out.append('\b');
                     case '\\', '"' -> out.append(n);
                     default -> out.append('\\').append(n);
                 }
-                keep = out.length();
                 continue;
             }
             out.append(c);
-            if (quoted || !Character.isWhitespace(c)) keep = out.length();
         }
-        return out.substring(0, keep);
+        return out.toString();
     }
 
     /** Inverse of {@link #decode} for values regit writes. */
@@ -299,17 +526,34 @@ final class GitConfig {
         return quote ? "\"" + escaped + "\"" : escaped;
     }
 
+    /** Replace the last entry for {@code key} (the one readers see) with its continuation lines, or append one. */
     private static void setKey(List<String> lines, String key, String value) {
-        for (int i = 1; i < lines.size(); i++) {
-            String stripped = lines.get(i).strip();
-            int eq = stripped.indexOf('=');
-            String k = (eq < 0 ? stripped : stripped.substring(0, eq)).strip();
-            if (k.equalsIgnoreCase(key)) {
-                lines.set(i, "\t" + key + " = " + value);
-                return;
+        int match = -1, matchEnd = -1;
+        String matchHeader = null;
+        for (int i = 0; i < lines.size(); i++) {
+            String raw = lines.get(i), header = null;
+            if (i == 0) { // an entry may follow the header on the same line
+                String stripped = raw.strip();
+                int close = raw.indexOf(stripped) + headerEnd(stripped) + 1;
+                header = raw.substring(0, close);
+                raw = raw.substring(close);
             }
+            String stripped = raw.strip();
+            if (stripped.isEmpty() || stripped.startsWith("#") || stripped.startsWith(";")) continue;
+            int eq = raw.indexOf('=');
+            int end = eq < 0 ? i : readContinuation(lines, i, raw.substring(eq + 1), null);
+            if ((eq < 0 ? raw : raw.substring(0, eq)).strip().equalsIgnoreCase(key)) {
+                match = i;
+                matchEnd = end;
+                matchHeader = header;
+            }
+            i = end;
         }
-        lines.add("\t" + key + " = " + value);
+        String entry = "\t" + key + " = " + value;
+        if (match < 0) { lines.add(entry); return; }
+        if (matchEnd > match) lines.subList(match + 1, matchEnd + 1).clear();
+        if (matchHeader == null) lines.set(match, entry);
+        else { lines.set(0, matchHeader); lines.add(1, entry); }
     }
 
     private static String serialize(List<Section> sections) {
