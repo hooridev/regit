@@ -92,4 +92,189 @@ class IgnoreTest {
         assertEquals(Set.of("a.main"), linked.status().untracked());
         assertThrows(IOException.class, () -> linked.stage("a.secret"));
     }
+
+    private static void writeFile(Path dir, String name, String text) throws IOException {
+        Path path = dir.resolve(name);
+        Files.createDirectories(path.getParent());
+        Files.writeString(path, text);
+    }
+
+    private static Set<String> gitIgnored(Path repoDir, Map<String, String> env) throws Exception {
+        String out = git(repoDir, env, "ls-files", "--others", "--ignored", "--exclude-standard", "-z");
+        return out.isEmpty() ? Set.of() : new HashSet<>(Arrays.asList(out.split("\u0000")));
+    }
+
+    private static Set<String> regitIgnored(Path repoDir, Map<String, String> env, List<String> candidates) throws IOException {
+        var rules = new IgnoreRules(Layout.open(repoDir), env);
+        var ignored = new HashSet<String>();
+        for (String name : candidates) {
+            Path file = repoDir.resolve(name);
+            if (rules.excludes(file, Files.isDirectory(file))) ignored.add(name);
+        }
+        return ignored;
+    }
+
+    @Test void globalExcludesDefaultXdgHomeFallbackAndMissing(@TempDir Path envDir) throws Exception {
+        Repository.init(root, "main");
+        var candidates = List.of(".DS_Store", "keep.txt", "sub/a.bak", "top-only", "sub/top-only", "dir/file");
+        for (String path : candidates) write(path, path);
+
+        Path home = envDir.resolve("home");
+        Path xdg = envDir.resolve("xdg");
+        writeFile(home, ".config/git/ignore", "*.bak\n/top-only\n");
+        writeFile(xdg, "git/ignore", ".DS_Store\ndir/\n");
+
+        // XDG_CONFIG_HOME takes precedence over $HOME/.config/git/ignore
+        Map<String, String> xdgEnv = Map.of("HOME", home.toString(), "XDG_CONFIG_HOME", xdg.toString());
+        assertEquals(gitIgnored(root, xdgEnv), regitIgnored(root, xdgEnv, candidates));
+        assertEquals(Set.of(".DS_Store", "dir/file"), regitIgnored(root, xdgEnv, candidates));
+
+        // Empty or unset XDG_CONFIG_HOME falls back to $HOME/.config/git/ignore
+        Map<String, String> emptyXdgEnv = Map.of("HOME", home.toString(), "XDG_CONFIG_HOME", "");
+        assertEquals(gitIgnored(root, emptyXdgEnv), regitIgnored(root, emptyXdgEnv, candidates));
+        assertEquals(Set.of("sub/a.bak", "top-only"), regitIgnored(root, emptyXdgEnv, candidates));
+        assertEquals(Set.of("sub/a.bak", "top-only"), regitIgnored(root, Map.of("HOME", home.toString()), candidates));
+
+        // Missing global excludes file is not an error
+        Map<String, String> missingEnv = Map.of("HOME", envDir.resolve("missing-home").toString(), "XDG_CONFIG_HOME", "");
+        assertEquals(gitIgnored(root, missingEnv), regitIgnored(root, missingEnv, candidates));
+        assertEquals(Set.of(), regitIgnored(root, missingEnv, candidates));
+    }
+
+    @Test void unreadableGlobalFilesAndNonUtf8CommentsDoNotStopRepositoryRules(@TempDir Path envDir) throws Exception {
+        Repository.init(root, "main");
+        var candidates = List.of("a.tmp", "b.log", "c.bak", "keep.txt");
+        for (String path : candidates) write(path, path);
+        write(".gitignore", "*.tmp\n");
+        Path home = envDir.resolve("home");
+
+        // A Latin-1 comment is skipped before decoding; the pattern after it still applies
+        writeFile(home, ".config/git/ignore", "");
+        Files.write(home.resolve(".config/git/ignore"), new byte[] {'#', ' ', 'c', 'a', 'f', (byte) 0xE9, '\n', '*', '.', 'l', 'o', 'g', '\n'});
+        Map<String, String> env = Map.of("HOME", home.toString(), "XDG_CONFIG_HOME", "");
+        assertEquals(gitIgnored(root, env), regitIgnored(root, env, candidates));
+        assertEquals(Set.of("a.tmp", "b.log"), regitIgnored(root, env, candidates));
+
+        // A Latin-1 comment in ~/.gitconfig does not stop a repository core.excludesFile
+        Path latin1 = envDir.resolve("latin1-home");
+        Files.createDirectories(latin1);
+        Files.write(latin1.resolve(".gitconfig"), new byte[] {'#', ' ', 'M', (byte) 0xFC, 'l', 'l', 'e', 'r', '\n'});
+        git(root, "config", "core.excludesFile", "latin1.ignore");
+        write("latin1.ignore", "*.bak\n");
+        var latin1Env = Map.of("HOME", latin1.toString(), "XDG_CONFIG_HOME", "", "GIT_CONFIG_GLOBAL", latin1.resolve(".gitconfig").toString());
+        assertEquals(gitIgnored(root, latin1Env), regitIgnored(root, latin1Env, candidates));
+        git(root, "config", "--unset", "core.excludesFile");
+
+        // A repository config the writers cannot parse still makes open fail up front
+        Path local = root.resolve(".git/config");
+        byte[] before = Files.readAllBytes(local);
+        Files.write(local, new byte[] {'#', ' ', (byte) 0xFC, '\n'}, StandardOpenOption.APPEND);
+        assertThrows(IOException.class, () -> Repository.open(root));
+        Files.write(local, before);
+
+        // An unreadable global excludes file and an unreadable ~/.gitconfig are skipped, as Git does
+        Path ignore = home.resolve(".config/git/ignore");
+        Path gitconfig = Files.writeString(home.resolve(".gitconfig"), "[core]\n\texcludesFile = ~/other\n");
+        Files.setPosixFilePermissions(ignore, Set.of());
+        Files.setPosixFilePermissions(gitconfig, Set.of());
+        org.junit.jupiter.api.Assumptions.assumeFalse(Files.isReadable(ignore), "running as root");
+        try {
+            git(root, "config", "core.excludesFile", "local.ignore");
+            write("local.ignore", "*.bak\n");
+            var unreadableEnv = Map.of("HOME", home.toString(), "XDG_CONFIG_HOME", "", "GIT_CONFIG_GLOBAL", gitconfig.toString());
+            assertEquals(Set.of("a.tmp", "c.bak"), regitIgnored(root, unreadableEnv, candidates));
+            git(root, "config", "--unset", "core.excludesFile");
+            assertEquals(Set.of("a.tmp"), regitIgnored(root, unreadableEnv, candidates));
+        } finally {
+            Files.setPosixFilePermissions(ignore, Set.of(java.nio.file.attribute.PosixFilePermission.OWNER_READ,
+                    java.nio.file.attribute.PosixFilePermission.OWNER_WRITE));
+            Files.setPosixFilePermissions(gitconfig, Set.of(java.nio.file.attribute.PosixFilePermission.OWNER_READ,
+                    java.nio.file.attribute.PosixFilePermission.OWNER_WRITE));
+        }
+    }
+
+    @Test void coreExcludesFileTildeRelativeIncludeSymlinkMissingAndEmpty(@TempDir Path envDir) throws Exception {
+        Repository.init(root, "main");
+        var candidates = List.of("a.tmp", "b.log", "c.sym", "keep.txt");
+        for (String path : candidates) write(path, path);
+
+        Path home = envDir.resolve("home");
+        Path gitconfig = home.resolve(".gitconfig");
+        // Default file ignores keep.txt; any configured core.excludesFile must override it
+        writeFile(home, ".config/git/ignore", "keep.txt\n");
+        Map<String, String> env = Map.of("HOME", home.toString(), "XDG_CONFIG_HOME", "",
+                "GIT_CONFIG_GLOBAL", gitconfig.toString());
+
+        // core.excludesFile with ~/ expansion via an included config file
+        writeFile(home, "extra.cfg", "[core]\n\texcludesFile = ~/my-ignore\n");
+        writeFile(home, "my-ignore", "*.tmp\n");
+        writeFile(home, ".gitconfig", "[include]\n\tpath = extra.cfg\n");
+        assertEquals(gitIgnored(root, env), regitIgnored(root, env, candidates));
+        assertEquals(Set.of("a.tmp"), regitIgnored(root, env, candidates));
+
+        // Relative core.excludesFile resolves against the worktree root
+        write("rules/custom.ignore", "*.log\n");
+        writeFile(home, ".gitconfig", "[core]\n\texcludesFile = rules/custom.ignore\n");
+        assertEquals(gitIgnored(root, env), regitIgnored(root, env, candidates));
+        assertEquals(Set.of("b.log"), regitIgnored(root, env, candidates));
+
+        // Symlinked global excludes file is followed, as Git does
+        Path realIgnore = envDir.resolve("real-ignore");
+        Files.writeString(realIgnore, "*.sym\n");
+        Files.createSymbolicLink(home.resolve("sym-ignore"), realIgnore);
+        writeFile(home, ".gitconfig", "[core]\n\texcludesFile = ~/sym-ignore\n");
+        assertEquals(gitIgnored(root, env), regitIgnored(root, env, candidates));
+        assertEquals(Set.of("c.sym"), regitIgnored(root, env, candidates));
+
+        // Missing core.excludesFile is not an error and does not fall back to ~/.config/git/ignore
+        writeFile(home, ".gitconfig", "[core]\n\texcludesFile = ~/does-not-exist\n");
+        assertEquals(gitIgnored(root, env), regitIgnored(root, env, candidates));
+        assertEquals(Set.of(), regitIgnored(root, env, candidates));
+
+        // Empty core.excludesFile disables global excludes without falling back
+        writeFile(home, ".gitconfig", "[core]\n\texcludesFile =\n");
+        assertEquals(gitIgnored(root, env), regitIgnored(root, env, candidates));
+        assertEquals(Set.of(), regitIgnored(root, env, candidates));
+    }
+
+    @Test void globalExcludesHasLowestPrecedenceBelowInfoExcludeAndGitignore(@TempDir Path envDir) throws Exception {
+        Repository.init(root, "main");
+        Path home = envDir.resolve("home");
+        writeFile(home, ".config/git/ignore", "*.glob\n!fail.info\n!fail.gi\n");
+        write(".git/info/exclude", "*.info\n!info-keep.glob\n");
+        write(".gitignore", "*.gi\n!gi-keep.glob\n");
+        write("sub/.gitignore", "!sub-keep.glob\n");
+
+        var candidates = List.of("drop.glob", "info-keep.glob", "gi-keep.glob",
+                "sub/drop.glob", "sub/sub-keep.glob", "fail.info", "fail.gi", "plain.txt");
+        for (String path : candidates) write(path, path);
+
+        Map<String, String> env = Map.of("HOME", home.toString(), "XDG_CONFIG_HOME", "");
+        assertEquals(gitIgnored(root, env), regitIgnored(root, env, candidates));
+        assertEquals(Set.of("drop.glob", "sub/drop.glob", "fail.info", "fail.gi"), regitIgnored(root, env, candidates));
+    }
+
+    @Test void statusIgnoredFilesAndStagingHonorGlobalExcludes(@TempDir Path envDir) throws Exception {
+        Repository repo = Repository.init(root, "main");
+        Path globalIgnore = envDir.resolve("global.ignore");
+        Files.writeString(globalIgnore, "*.ds\nidea/\n");
+        git(root, "config", "core.excludesFile", globalIgnore.toString());
+
+        write("app.java", "class App {}\n");
+        write("a.ds", "ds");
+        write("sub/b.ds", "ds");
+        write("idea/workspace.xml", "<project/>");
+
+        assertEquals(Set.of("app.java"), repo.status().untracked());
+        assertEquals(gitIgnored(root, Map.of()), repo.ignoredFiles());
+        assertEquals(Set.of("a.ds", "idea/workspace.xml", "sub/b.ds"), repo.ignoredFiles());
+        assertTrue(assertThrows(IOException.class, () -> repo.stage("a.ds")).getMessage().contains("a.ds"));
+        assertTrue(assertThrows(IOException.class, () -> repo.stage("idea/workspace.xml")).getMessage().contains("idea/workspace.xml"));
+
+        repo.stageAll();
+        assertEquals(Set.of("app.java"), repo.status().staged().keySet());
+        assertTrue(repo.status().untracked().isEmpty());
+        assertEquals("A  app.java\n!! a.ds\n!! idea/workspace.xml\n!! sub/b.ds",
+                git(root, "status", "--porcelain", "--ignored", "-uall"));
+    }
 }

@@ -5,7 +5,7 @@ description: Inspect working tree status, stage files with -A/-u/-N, and create 
 
 ## Checking Status (`git status`)
 
-`repo.status()` returns a structured `Status` record with staged, unstaged, and untracked paths in Git's canonical byte order. Worktree `.gitignore` files and `.git/info/exclude` are evaluated automatically.
+`repo.status()` returns a structured `Status` record with staged, unstaged, and untracked paths in Git's canonical byte order. Worktree `.gitignore` files, `.git/info/exclude`, and the global excludes file (`core.excludesFile`, defaulting to `$XDG_CONFIG_HOME/git/ignore` or `~/.config/git/ignore`) are evaluated automatically.
 
 ```java title="CheckStatus.java"
 // Quick clean check (includes staged, unstaged, untracked, and conflicted paths)

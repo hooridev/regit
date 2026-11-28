@@ -34,11 +34,12 @@ final class GitConfig {
         var ctx = new IncludeContext(layout, env.get("HOME"));
         Optional<String> found = null;
         for (Path global : globalFiles(env)) {
+            if (Files.exists(global) && !Files.isReadable(global)) continue; // Git skips an unreadable user config
             Optional<String> v = lookupFile(global, section, subsection, name, ctx, 0);
             if (v != null) found = v;
         }
         Path commonConfig = layout.common().resolve("config");
-        List<Section> common = parse(commonConfig);
+        List<Section> common = parse(commonConfig, true);
         Optional<String> localValue = lookupSections(commonConfig, common, section, subsection, name, ctx, 0);
         if (localValue != null) found = localValue;
         Optional<String> worktreeConfig = lookupDirect(common, "extensions", null, "worktreeConfig");
@@ -60,6 +61,7 @@ final class GitConfig {
 
     /** Like {@link #getLocal} without following includes, as Git's repository format check reads it. */
     static Optional<String> getDirect(Layout layout, String section, String key) throws IOException {
+        // Strict: open fails on a repository config the writers could not parse, before any operation starts.
         Optional<String> found = lookupDirect(parse(layout.common().resolve("config")), section, null, key);
         return found == null ? Optional.empty() : Optional.of(found.orElse("true"));
     }
@@ -92,7 +94,7 @@ final class GitConfig {
 
     private static Optional<String> lookupFile(Path file, String type, String subsection, String key,
                                                IncludeContext ctx, int depth) throws IOException {
-        return lookupSections(file, parse(file), type, subsection, key, ctx, depth);
+        return lookupSections(file, parse(file, true), type, subsection, key, ctx, depth);
     }
 
     private static Optional<String> lookupSections(Path file, List<Section> sections, String type, String subsection,
@@ -105,7 +107,7 @@ final class GitConfig {
             }
             if (isActiveInclude(s, file, ctx)) {
                 for (Optional<String> rawPath : entries(s, "path")) {
-                    Path target = rawPath.isEmpty() ? null : resolveIncludePath(file, rawPath.get(), ctx.home);
+                    Path target = rawPath.isEmpty() ? null : expandPath(file.toAbsolutePath().getParent(), rawPath.get(), ctx.home);
                     if (target == null || !Files.exists(target)) continue; // Git skips a missing file before counting depth
                     if (depth >= MAX_INCLUDE_DEPTH) {
                         throw new IOException("Exceeded maximum include depth (" + MAX_INCLUDE_DEPTH + ") while including " + target);
@@ -215,7 +217,8 @@ final class GitConfig {
         return out.toString();
     }
 
-    private static Path resolveIncludePath(Path includingFile, String rawPath, String home) {
+    /** Expand a Git config path ({@code ~/} against {@code home}, relative paths against {@code baseDir}); null if unusable. */
+    static Path expandPath(Path baseDir, String rawPath, String home) {
         if (rawPath.isEmpty() || rawPath.equals("~")) return null;
         if (rawPath.startsWith("~/")) {
             if (home == null || home.isEmpty()) return null;
@@ -224,8 +227,7 @@ final class GitConfig {
         }
         Path target = Path.of(rawPath);
         if (target.isAbsolute()) return target;
-        Path dir = includingFile.toAbsolutePath().getParent();
-        return dir == null ? target : dir.resolve(target);
+        return baseDir == null ? target : baseDir.resolve(target);
     }
 
     private static String toSlash(String path) {
@@ -366,12 +368,19 @@ final class GitConfig {
         }
     }
 
-    private static List<Section> parse(Path file) throws IOException {
+    private static List<Section> parse(Path file) throws IOException { return parse(file, false); }
+
+    /**
+     * {@code lenient} is for read-only lookups: bytes that are not UTF-8 (a Latin-1 comment or name) become U+FFFD
+     * instead of failing, as Git reads bytes. Writers parse strictly so they never write such a file back altered.
+     */
+    private static List<Section> parse(Path file, boolean lenient) throws IOException {
         var sections = new ArrayList<Section>();
         if (!Files.exists(file)) return sections;
         Section current = null;
         int cont = -1;
-        for (String raw : Files.readAllLines(file)) {
+        for (String raw : lenient ? new String(Files.readAllBytes(file), java.nio.charset.StandardCharsets.UTF_8).lines().toList()
+                : Files.readAllLines(file)) {
             if (current == null && raw.startsWith("\uFEFF")) raw = raw.substring(1); // Git skips a UTF-8 BOM
             if (cont >= 0) {
                 current.lines().add(raw);
