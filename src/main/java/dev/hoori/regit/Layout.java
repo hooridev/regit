@@ -35,12 +35,16 @@ record Layout(Path root, Path admin, Path common) {
                 ? admin.resolve(line(admin.resolve("commondir"))).toRealPath() : admin;
         if (!Files.isDirectory(common.resolve("objects")) || !Files.isRegularFile(admin.resolve("HEAD")))
             throw new IOException("Expected repository root: " + directory);
-        var config = coreConfig(common);
-        if (!config.getOrDefault("repositoryformatversion", "0").equals("0") || config.containsKey("worktree"))
+        Layout layout = new Layout(root, admin, common);
+        Map<String, String> env = System.getenv();
+        // Git checks the version without includes; an include must not hide it, nor may an included one be ignored.
+        if (!GitConfig.getDirect(layout, "core", "repositoryformatversion").orElse("0").equals("0")
+                || !GitConfig.getLocal(layout, "core", "repositoryformatversion", env).orElse("0").equals("0")
+                || GitConfig.getLocal(layout, "core", "worktree", env).isPresent())
             throw new IOException("Unsupported repository format or custom core.worktree");
-        if (root == null && !bare(config))
+        if (root == null && !layout.isBareCommon())
             throw new IOException("Open the worktree root, not its metadata directory");
-        return new Layout(root, admin, common);
+        return layout;
     }
     Path head() { return admin.resolve("HEAD"); }
     Path index() { return admin.resolve("index"); }
@@ -116,39 +120,13 @@ record Layout(Path root, Path admin, Path common) {
             }
         }
     }
-    boolean isBareCommon() throws IOException { return bare(coreConfig(common)); }
-
-    private static boolean bare(Map<String, String> core) throws IOException {
-        return switch (core.getOrDefault("bare", "false").toLowerCase(Locale.ROOT)) {
+    boolean isBareCommon() throws IOException {
+        var main = new Layout(null, common, common); // the main worktree's view, so a linked worktree's onbranch: cannot change it
+        return switch (GitConfig.getLocal(main, "core", "bare", System.getenv()).orElse("false").toLowerCase(Locale.ROOT)) {
             case "true", "yes", "on", "1" -> true;
             case "false", "no", "off", "0", "" -> false;
             default -> throw new IOException("Invalid core.bare");
         };
-    }
-
-    private static Map<String,String> coreConfig(Path common) throws IOException {
-        var core = new HashMap<String,String>();
-        boolean inCore = false;
-        for (String raw : Files.readAllLines(common.resolve("config"))) {
-            String line = raw.strip();
-            if (line.startsWith("[")) {
-                int end = line.indexOf(']');
-                if (end < 0) throw new IOException("Invalid Git config section");
-                String section = line.substring(1, end).strip().toLowerCase(Locale.ROOT);
-                if (section.equals("include") || section.startsWith("includeif "))
-                    throw new IOException("Repository config includes are unsupported");
-                inCore = section.equals("core");
-            } else if (inCore) {
-                String[] pair = line.split("=", 2);
-                String key = pair[0].strip().toLowerCase(Locale.ROOT);
-                if (!Set.of("repositoryformatversion", "bare", "worktree").contains(key)) continue;
-                String value = pair.length == 1 ? "true" : pair[1].split("[#;]", 2)[0].strip();
-                if (value.length() >= 2 && value.startsWith("\"") && value.endsWith("\""))
-                    value = value.substring(1, value.length()-1);
-                core.put(key, value);
-            }
-        }
-        return core;
     }
     void ready() throws IOException {
         ready(false);
