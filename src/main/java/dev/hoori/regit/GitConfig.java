@@ -324,7 +324,9 @@ final class GitConfig {
                 Section s = sections.get(i);
                 if (s.matches("branch", oldName)) {
                     var updatedLines = new ArrayList<>(s.lines());
-                    updatedLines.set(0, "[branch \"" + escape(newName) + "\"]");
+                    String raw = updatedLines.get(0), header = raw.strip(); // keep an entry after the header verbatim
+                    String suffix = raw.substring(raw.indexOf(header) + headerEnd(header) + 1);
+                    updatedLines.set(0, "[branch \"" + escape(newName) + "\"]" + suffix);
                     sections.set(i, new Section("branch", newName, updatedLines));
                     changed = true;
                 }
@@ -382,8 +384,8 @@ final class GitConfig {
                 lines.add(raw);
                 current = new Section(type, sub, lines);
                 sections.add(current);
-                String rest = stripped.substring(end + 1);
-                int eq = rest.indexOf('=');
+                String rest = stripped.substring(end + 1).strip();
+                int eq = rest.startsWith("#") || rest.startsWith(";") ? -1 : rest.indexOf('=');
                 if (eq >= 0) cont = continuationState(rest.substring(eq + 1), false);
             } else {
                 if (current == null) {

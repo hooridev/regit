@@ -266,7 +266,7 @@ class ErgonomicsTest {
 
     private static Optional<String> gitConfigGet(Path dir, Map<String, String> env, String key) throws Exception {
         var pb = new ProcessBuilder("git", "-C", dir.toString(), "config", "--get", key).redirectErrorStream(true);
-        pb.environment().remove("GIT_CONFIG_GLOBAL");
+        pb.environment().keySet().removeIf(k -> k.startsWith("GIT_")); // no inherited GIT_DIR, GIT_CONFIG_*, ...
         pb.environment().remove("XDG_CONFIG_HOME");
         pb.environment().putAll(Map.of("GIT_CONFIG_NOSYSTEM", "1", "LC_ALL", "C"));
         pb.environment().putAll(env);
@@ -524,6 +524,12 @@ class ErgonomicsTest {
         Files.writeString(config, Files.readString(config) + "[branch \"dev\"] remote = first\n\tremote = previous\n");
         GitConfig.setUpstream(Layout.open(repoDir), "dev", "origin", "dev");
         assertEquals(gitConfigGet(repoDir, env, "branch.dev.remote"), Optional.of("origin")); // the last entry is replaced
+
+        // A comment after a header is not a continued value, and renaming keeps an entry on the header line
+        Files.writeString(config, Files.readString(config) + "[note] # x = \\\n[branch \"topic\"] merge = refs/heads/topic\n[user]\n\tname = After Comment\n");
+        assertEquals(gitConfigGet(repoDir, env, "user.name"), repo.config("user.name", env));
+        GitConfig.renameBranchSection(Layout.open(repoDir), "topic", "renamed");
+        assertEquals(Optional.of("refs/heads/topic"), gitConfigGet(repoDir, env, "branch.renamed.merge"));
 
         // ~/ in gitdir: expands to the real home, so a symlinked HOME still matches repositories under the real one
         Path realHome = tmp.resolve("real-home");
