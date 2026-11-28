@@ -263,4 +263,366 @@ class ErgonomicsTest {
         assertEquals("Repo Common", mainIdentity.name());
         assertEquals("global@example.org", mainIdentity.email());
     }
+
+    private static Optional<String> gitConfigGet(Path dir, Map<String, String> env, String key) throws Exception {
+        var pb = new ProcessBuilder("git", "-C", dir.toString(), "config", "--get", key).redirectErrorStream(true);
+        pb.environment().keySet().removeIf(k -> k.startsWith("GIT_")); // no inherited GIT_DIR, GIT_CONFIG_*, ...
+        pb.environment().remove("XDG_CONFIG_HOME");
+        pb.environment().putAll(Map.of("GIT_CONFIG_NOSYSTEM", "1", "LC_ALL", "C"));
+        pb.environment().putAll(env);
+        var p = pb.start();
+        String out = new String(p.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        int code = p.waitFor();
+        if (code == 1) return Optional.empty();
+        assertEquals(0, code, () -> "git config --get " + key + " failed (" + code + "):\n" + out);
+        return Optional.of(out.endsWith("\n") ? out.substring(0, out.length() - 1) : out);
+    }
+
+    @Test void configIncludesRelativeTildePositionAndMissing() throws Exception {
+        Path home = tmp.resolve("inc-home");
+        Map<String, String> env = Map.of("HOME", home.toString());
+        Path repoDir = tmp.resolve("inc-repo");
+        Repository repo = Repository.init(repoDir);
+
+        // Position semantics, relative path, nested relative path, tilde path, multiple paths, missing file
+        writeFile(home, ".gitconfig", """
+                [user]
+                \tname = Before
+                \temail = before@example.org
+                [custom]
+                \tfirst = from-root
+                \tsecond = from-root
+                [include]
+                \tpath = sub/a.cfg
+                \tpath = ~/tilde.cfg
+                \tpath = missing.cfg
+                [user]
+                \tname = After
+                """);
+        writeFile(home, "sub/a.cfg", """
+                [user]
+                \tname = FromA
+                \temail = a@example.org
+                [custom]
+                \tfirst = from-a
+                [include]
+                \tpath = nested/b.cfg
+                """);
+        writeFile(home, "sub/nested/b.cfg", """
+                [custom]
+                \tsecond = from-nested-b
+                \tonlyNested = yes
+                """);
+        writeFile(home, "tilde.cfg", """
+                [user]
+                \temail = tilde@example.org
+                [custom]
+                \tfromTilde = expanded
+                """);
+
+        for (String key : List.of("user.name", "user.email", "custom.first", "custom.second",
+                "custom.onlyNested", "custom.fromTilde", "custom.absent")) {
+            assertEquals(gitConfigGet(repoDir, env, key), repo.config(key, env), key);
+        }
+        assertEquals(Optional.of("After"), repo.config("user.name", env));
+        assertEquals(Optional.of("tilde@example.org"), repo.config("user.email", env));
+        assertEquals(Optional.of("from-a"), repo.config("custom.first", env));
+        assertEquals(Optional.of("from-nested-b"), repo.config("custom.second", env));
+        assertEquals(Optional.of("expanded"), repo.config("custom.fromTilde", env));
+        Identity id = repo.configuredIdentity(env).orElseThrow();
+        assertEquals("After", id.name());
+        assertEquals("tilde@example.org", id.email());
+
+        // Local repo config and config.worktree both follow includes (extensions.worktreeConfig itself is read directly)
+        writeFile(repo.commonDir(), "local-extra.cfg", "[custom]\n\tlocalInc = yes\n");
+        Files.writeString(repo.commonDir().resolve("config"),
+                Files.readString(repo.commonDir().resolve("config"))
+                        + "[extensions]\n\tworktreeConfig = true\n[include]\n\tpath = local-extra.cfg\n");
+        writeFile(repo.gitDir(), "wt-extra.cfg", "[custom]\n\twtInc = from-wt-inc\n");
+        writeFile(repo.gitDir(), "config.worktree", "[include]\n\tpath = wt-extra.cfg\n");
+
+        assertEquals(gitConfigGet(repoDir, env, "custom.localInc"), repo.config("custom.localInc", env));
+        assertEquals(Optional.of("yes"), repo.config("custom.localInc", env));
+        assertEquals(gitConfigGet(repoDir, env, "custom.wtInc"), repo.config("custom.wtInc", env));
+        assertEquals(Optional.of("from-wt-inc"), repo.config("custom.wtInc", env));
+    }
+
+    @Test void configIncludeIfGitdirOnbranchAndUnknown() throws Exception {
+        Path home = tmp.resolve("if-home");
+        Map<String, String> env = Map.of("HOME", home.toString());
+        Path workRepoDir = home.resolve("work/MyRepo");
+        Path personalRepoDir = home.resolve("personal/Other");
+        Repository workRepo = Repository.init(workRepoDir).withAuthor("Init", "init@example.org");
+        Repository personalRepo = Repository.init(personalRepoDir);
+
+        writeFile(home, "work.cfg", "[user]\n\tname = Work User\n\temail = work@corp.example\n");
+        writeFile(home, "dotrel.cfg", "[flag]\n\tdotrel = yes\n");
+        writeFile(home, "bare-rel.cfg", "[flag]\n\tbarerel = yes\n");
+        writeFile(home, "cs-miss.cfg", "[flag]\n\tcsmiss = yes\n");
+        writeFile(home, "ci-hit.cfg", "[flag]\n\tcihit = yes\n");
+        writeFile(home, "exact-git-slash.cfg", "[flag]\n\tgitslash = yes\n");
+        writeFile(home, "on-main.cfg", "[flag]\n\tbranch = main\n");
+        writeFile(home, "on-feat-prefix.cfg", "[flag]\n\tfeatprefix = yes\n");
+        writeFile(home, "on-feat-star.cfg", "[flag]\n\tfeatstar = yes\n");
+        writeFile(home, "on-any.cfg", "[flag]\n\tanybranch = yes\n");
+        writeFile(home, "unsupported.cfg", "[flag]\n\tunsupported = yes\n");
+
+        writeFile(home, ".gitconfig", """
+                [user]
+                \tname = Default User
+                \temail = default@example.org
+                [includeIf "gitdir:~/work/"]
+                \tpath = work.cfg
+                [includeIf "gitdir:./work/"]
+                \tpath = dotrel.cfg
+                [includeIf "gitdir:MyRepo/"]
+                \tpath = bare-rel.cfg
+                [includeIf "gitdir:myrepo/"]
+                \tpath = cs-miss.cfg
+                [includeIf "gitdir/i:myrepo/"]
+                \tpath = ci-hit.cfg
+                [includeIf "gitdir:~/work/MyRepo/.git/"]
+                \tpath = exact-git-slash.cfg
+                [includeIf "onbranch:main"]
+                \tpath = on-main.cfg
+                [includeIf "onbranch:feature/"]
+                \tpath = on-feat-prefix.cfg
+                [includeIf "onbranch:feature/*"]
+                \tpath = on-feat-star.cfg
+                [includeIf "onbranch:**"]
+                \tpath = on-any.cfg
+                [includeIf "hasconfig:remote.*.url:https://example.org/**"]
+                \tpath = unsupported.cfg
+                [includeIf "unknown:anything"]
+                \tpath = unsupported.cfg
+                [includeIf "malformed-without-colon"]
+                \tpath = unsupported.cfg
+                """);
+
+        // Unborn "main" branch in workRepo matches gitdir, gitdir/i, and onbranch:main
+        List<String> keys = List.of("user.name", "user.email", "flag.dotrel", "flag.barerel",
+                "flag.csmiss", "flag.cihit", "flag.gitslash", "flag.branch",
+                "flag.featprefix", "flag.featstar", "flag.anybranch", "flag.unsupported");
+        for (String key : keys) {
+            assertEquals(gitConfigGet(workRepoDir, env, key), workRepo.config(key, env), "workRepo " + key);
+            assertEquals(gitConfigGet(personalRepoDir, env, key), personalRepo.config(key, env), "personalRepo " + key);
+        }
+        assertEquals("Work User", workRepo.configuredIdentity(env).orElseThrow().name());
+        assertEquals("Default User", personalRepo.configuredIdentity(env).orElseThrow().name());
+        assertEquals(Optional.empty(), workRepo.config("flag.csmiss", env));
+        assertEquals(Optional.of("yes"), workRepo.config("flag.cihit", env));
+        assertEquals(Optional.empty(), workRepo.config("flag.gitslash", env));
+        assertEquals(Optional.of("main"), workRepo.config("flag.branch", env));
+        assertEquals(Optional.empty(), workRepo.config("flag.unsupported", env));
+
+        // Linked worktree on nested branch: gitdir is .git/worktrees/<name> (matches .git/!), onbranch matches prefix not single *
+        writeFile(workRepoDir, "f.txt", "v1\n");
+        workRepo.stageAll();
+        Commit c1 = workRepo.commit("init\n");
+        Path wtDir = tmp.resolve("wt-outside-work");
+        Repository wt = workRepo.addWorktreeNewBranch(wtDir, "feature/ui/nav");
+        for (String key : keys) {
+            assertEquals(gitConfigGet(wtDir, env, key), wt.config(key, env), "wt " + key);
+        }
+        assertEquals(Optional.of("yes"), wt.config("flag.gitslash", env));
+        assertEquals(Optional.of("yes"), wt.config("flag.featprefix", env));
+        assertEquals(Optional.empty(), wt.config("flag.featstar", env));
+        assertEquals(Optional.empty(), wt.config("flag.branch", env));
+
+        // Detached HEAD matches no onbranch condition
+        Files.writeString(workRepo.gitDir().resolve("HEAD"), c1.id() + "\n");
+        assertEquals(gitConfigGet(workRepoDir, env, "flag.anybranch"), workRepo.config("flag.anybranch", env));
+        assertEquals(Optional.empty(), workRepo.config("flag.anybranch", env));
+        assertEquals(Optional.empty(), workRepo.config("flag.branch", env));
+    }
+
+    @Test void configIncludeDepthLimitAndCycles() throws Exception {
+        Path repoDir = tmp.resolve("depth-repo");
+        Repository repo = Repository.init(repoDir);
+
+        // Depth 10 succeeds (matches Git's MAX_INCLUDE_DEPTH = 10)
+        Path home10 = tmp.resolve("home-depth-10");
+        Map<String, String> env10 = Map.of("HOME", home10.toString());
+        writeFile(home10, ".gitconfig", "[include]\n\tpath = f1.cfg\n");
+        for (int i = 1; i < 10; i++) {
+            writeFile(home10, "f" + i + ".cfg", "[include]\n\tpath = f" + (i + 1) + ".cfg\n");
+        }
+        writeFile(home10, "f10.cfg", "[depth]\n\tval = ok-at-10\n");
+        assertEquals(gitConfigGet(repoDir, env10, "depth.val"), repo.config("depth.val", env10));
+        assertEquals(Optional.of("ok-at-10"), repo.config("depth.val", env10));
+
+        // Depth 11 fails with IOException
+        Path home11 = tmp.resolve("home-depth-11");
+        Map<String, String> env11 = Map.of("HOME", home11.toString());
+        writeFile(home11, ".gitconfig", "[include]\n\tpath = f1.cfg\n");
+        for (int i = 1; i <= 10; i++) {
+            writeFile(home11, "f" + i + ".cfg", "[include]\n\tpath = f" + (i + 1) + ".cfg\n");
+        }
+        writeFile(home11, "f11.cfg", "[depth]\n\tval = too-deep\n");
+        IOException tooDeep = assertThrows(IOException.class, () -> repo.config("depth.val", env11));
+        assertTrue(tooDeep.getMessage().toLowerCase(Locale.ROOT).contains("depth"), tooDeep.getMessage());
+
+        // Self-cycle and indirect cycle fail with IOException
+        Path homeSelf = tmp.resolve("home-self-cycle");
+        writeFile(homeSelf, ".gitconfig", "[include]\n\tpath = .gitconfig\n");
+        assertThrows(IOException.class, () -> repo.config("a.b", Map.of("HOME", homeSelf.toString())));
+
+        Path homeCycle = tmp.resolve("home-cycle");
+        writeFile(homeCycle, ".gitconfig", "[include]\n\tpath = a.cfg\n");
+        writeFile(homeCycle, "a.cfg", "[include]\n\tpath = b.cfg\n");
+        writeFile(homeCycle, "b.cfg", "[include]\n\tpath = a.cfg\n");
+        assertThrows(IOException.class, () -> repo.config("a.b", Map.of("HOME", homeCycle.toString())));
+    }
+
+    @Test void configMatchesGitOnHeaderLineEntriesSymlinkedConfigAndValueWhitespace() throws Exception {
+        Path home = tmp.resolve("edge-home");
+        Map<String, String> env = Map.of("HOME", home.toString());
+        Path repoDir = home.resolve("work/repo");
+        Repository repo = Repository.init(repoDir);
+
+        // ~/.gitconfig is a symlink into dotfiles/: Git resolves ./ against the real directory of the file
+        writeFile(home, "dotfiles/gitconfig", """
+                [include] path = header.cfg
+                [includeIf "gitdir:./"]
+                \tpath = beside-target.cfg
+                [includeIf "gitdir:~/work/"] path = ~/work.cfg
+                [value]
+                \tspaced = a  \\
+                # not a comment
+                \ttabbed = x\ty
+                \twide = a\u3000b
+                """);
+        Files.createSymbolicLink(home.resolve(".gitconfig"), home.resolve("dotfiles/gitconfig"));
+        writeFile(home, "dotfiles/header.cfg", "[flag]\n\theader = yes\n");
+        writeFile(home, "dotfiles/beside-target.cfg", "[flag]\n\tbeside = yes\n");
+        writeFile(home, "work.cfg", "[user]\n\tname = Work\n");
+        for (String key : List.of("flag.header", "flag.beside", "user.name", "value.spaced", "value.tabbed", "value.wide"))
+            assertEquals(gitConfigGet(repoDir, env, key), repo.config(key, env), key);
+        assertEquals(Optional.of("Work"), repo.config("user.name", env));
+        assertEquals(Optional.of("a  "), repo.config("value.spaced", env)); // the next line is a comment
+
+        // A missing include in the deepest allowed file is skipped, not counted
+        Path deep = tmp.resolve("deep-home");
+        Map<String, String> deepEnv = Map.of("HOME", deep.toString());
+        writeFile(deep, ".gitconfig", "[include]\n\tpath = f1.cfg\n");
+        for (int i = 1; i < 10; i++) writeFile(deep, "f" + i + ".cfg", "[include]\n\tpath = f" + (i + 1) + ".cfg\n");
+        writeFile(deep, "f10.cfg", "[include]\n\tpath = missing.cfg\n[depth]\n\tval = ok\n");
+        assertEquals(gitConfigGet(repoDir, deepEnv, "depth.val"), repo.config("depth.val", deepEnv));
+
+        // A value continued at EOF must not swallow the section addRemote appends
+        Path config = repo.commonDir().resolve("config");
+        Files.writeString(config, Files.readString(config) + "[user]\n\temail = work@example.org\\");
+        repo.addRemote("origin", "https://example.org/r.git");
+        assertEquals(gitConfigGet(repoDir, env, "user.email"), repo.config("user.email", env));
+        assertEquals(gitConfigGet(repoDir, env, "remote.origin.url"), repo.config("remote.origin.url", env));
+
+        // setKey replaces an entry on the header line together with its continuation line
+        Files.writeString(config, Files.readString(config) + "[branch \"main\"] merge = refs/heads/old\\\nremote = bogus\n");
+        GitConfig.setUpstream(Layout.open(repoDir), "main", "origin", "main");
+        assertEquals("refs/heads/main\n", git(repoDir, env, "config", "--get-all", "branch.main.merge") + "\n");
+        assertEquals(gitConfigGet(repoDir, env, "branch.main.remote"), Optional.of("origin"));
+        Files.writeString(config, Files.readString(config) + "[branch \"dev\"] remote = first\n\tremote = previous\n");
+        GitConfig.setUpstream(Layout.open(repoDir), "dev", "origin", "dev");
+        assertEquals(gitConfigGet(repoDir, env, "branch.dev.remote"), Optional.of("origin")); // the last entry is replaced
+
+        // A comment after a header is not a continued value, and renaming keeps an entry on the header line
+        Files.writeString(config, Files.readString(config) + "[note] # x = \\\n[branch \"topic\"] merge = refs/heads/topic\n[user]\n\tname = After Comment\n");
+        assertEquals(gitConfigGet(repoDir, env, "user.name"), repo.config("user.name", env));
+        GitConfig.renameBranchSection(Layout.open(repoDir), "topic", "renamed");
+        assertEquals(Optional.of("refs/heads/topic"), gitConfigGet(repoDir, env, "branch.renamed.merge"));
+
+        // ~/ in gitdir: expands to the real home, so a symlinked HOME still matches repositories under the real one
+        Path realHome = tmp.resolve("real-home");
+        Path linkHome = Files.createSymbolicLink(tmp.resolve("link-home"), Files.createDirectories(realHome));
+        Map<String, String> linkEnv = Map.of("HOME", linkHome.toString());
+        Repository realRepo = Repository.init(realHome.resolve("work/r"));
+        writeFile(realHome, ".gitconfig", "[includeIf \"gitdir:~/work/\"]\n\tpath = work.cfg\n");
+        writeFile(realHome, "work.cfg", "[user]\n\tname = Real Work\n");
+        assertEquals(gitConfigGet(realHome.resolve("work/r"), linkEnv, "user.name"), realRepo.config("user.name", linkEnv));
+        assertEquals(Optional.of("Real Work"), realRepo.config("user.name", linkEnv));
+    }
+
+    @Test void configContinuationLinesAndWriterPreservation() throws Exception {
+        Path home = tmp.resolve("cont-home");
+        Map<String, String> env = Map.of("HOME", home.toString());
+        Path repoDir = tmp.resolve("cont-repo");
+        Repository repo = Repository.init(repoDir);
+
+        writeFile(home, "extra.cfg", "[cont]\n\tfromInc = yes\n");
+        writeFile(home, ".gitconfig", """
+                [user]
+                \tname = Sam \\
+                Example
+                \temail = sam@\\
+                example.org
+                [cont]
+                \tspaces = foo\\
+                  bar
+                \tmulti = a\\
+                b\\
+                c
+                \tquoted = "hello # \\
+                ; world"
+                \tescaped = C:\\\\foo\\\\
+                \tafterEscaped = ok
+                \ttriple = a\\\\\\
+                b
+                \tcommented = kept # trailing \\
+                \tafterComment = also-ok
+                \tbracket = foo\\
+                [other]
+                [include]
+                \tpath = ex\\
+                tra.cfg
+                """);
+
+        for (String key : List.of("user.name", "user.email", "cont.spaces", "cont.multi", "cont.quoted",
+                "cont.escaped", "cont.afterEscaped", "cont.triple", "cont.commented", "cont.afterComment",
+                "cont.bracket", "cont.fromInc")) {
+            assertEquals(gitConfigGet(repoDir, env, key), repo.config(key, env), key);
+        }
+        Identity sam = repo.configuredIdentity(env).orElseThrow();
+        assertEquals("Sam Example", sam.name());
+        assertEquals("sam@example.org", sam.email());
+        assertEquals(Optional.of("foo  bar"), repo.config("cont.spaces", env));
+        assertEquals(Optional.of("hello # ; world"), repo.config("cont.quoted", env));
+        assertEquals(Optional.of("C:\\foo\\"), repo.config("cont.escaped", env));
+        assertEquals(Optional.of("a\\b"), repo.config("cont.triple", env));
+        assertEquals(Optional.of("foo[other]"), repo.config("cont.bracket", env));
+        assertEquals(Optional.of("yes"), repo.config("cont.fromInc", env));
+
+        // Writers preserve untouched continuation lines byte-for-byte and cleanly replace continued keys they update
+        Path localConfig = repo.commonDir().resolve("config");
+        String continuedUser = "[user]\n\temail = kept@\\\nexample.org\n";
+        String continuedBranch = """
+                [branch "main"]
+                \tdescription = line1 \\
+                \tremote = not-a-key
+                \tremote = old\\
+                -remote
+                \tmerge = refs/heads/\\
+                old-branch
+                """;
+        Files.writeString(localConfig, Files.readString(localConfig) + continuedUser + continuedBranch);
+
+        // addRemote keeps unrelated continued section byte-identical
+        repo.addRemote("origin", "https://example.org/org/repo.git");
+        String afterAddRemote = Files.readString(localConfig);
+        assertTrue(afterAddRemote.contains(continuedUser), afterAddRemote);
+        assertEquals(Optional.of("kept@example.org"), repo.config("user.email", Map.of()));
+
+        // setUpstream replaces continued remote/merge without leaving orphaned lines, keeping description untouched
+        GitConfig.setUpstream(Layout.open(repoDir), "main", "origin", "main");
+        String afterUpstream = Files.readString(localConfig);
+        assertTrue(afterUpstream.contains(continuedUser), afterUpstream);
+        assertTrue(afterUpstream.contains("\tdescription = line1 \\\n\tremote = not-a-key\n"), afterUpstream);
+        assertFalse(afterUpstream.contains("-remote"), afterUpstream);
+        assertFalse(afterUpstream.contains("old-branch"), afterUpstream);
+        assertEquals(Optional.of("origin"), gitConfigGet(repoDir, Map.of(), "branch.main.remote"));
+        assertEquals(Optional.of("refs/heads/main"), gitConfigGet(repoDir, Map.of(), "branch.main.merge"));
+        assertEquals(Optional.of("line1  remote = not-a-key"), gitConfigGet(repoDir, Map.of(), "branch.main.description"));
+        assertEquals(Optional.of("origin"), repo.config("branch.main.remote", Map.of()));
+        assertEquals(Optional.of("refs/heads/main"), repo.config("branch.main.merge", Map.of()));
+        assertEquals(Optional.of("line1  remote = not-a-key"), repo.config("branch.main.description", Map.of()));
+    }
 }
