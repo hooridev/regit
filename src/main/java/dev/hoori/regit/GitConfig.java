@@ -51,6 +51,19 @@ final class GitConfig {
         return found == null ? Optional.empty() : Optional.of(found.orElse(""));
     }
 
+    /** Read a key from {@code <common>/config} only, following includes; a valueless entry returns {@code "true"}. */
+    static Optional<String> getLocal(Layout layout, String section, String key, Map<String, String> env) throws IOException {
+        var ctx = new IncludeContext(layout, env.get("HOME"));
+        Optional<String> found = lookupFile(layout.common().resolve("config"), section, null, key, ctx, 0);
+        return found == null ? Optional.empty() : Optional.of(found.orElse("true"));
+    }
+
+    /** Like {@link #getLocal} without following includes, as Git's repository format check reads it. */
+    static Optional<String> getDirect(Layout layout, String section, String key) throws IOException {
+        Optional<String> found = lookupDirect(parse(layout.common().resolve("config")), section, null, key);
+        return found == null ? Optional.empty() : Optional.of(found.orElse("true"));
+    }
+
     private static List<Path> globalFiles(Map<String, String> env) {
         String home = env.get("HOME");
         String xdg = env.get("XDG_CONFIG_HOME");
@@ -359,6 +372,7 @@ final class GitConfig {
         Section current = null;
         int cont = -1;
         for (String raw : Files.readAllLines(file)) {
+            if (current == null && raw.startsWith("\uFEFF")) raw = raw.substring(1); // Git skips a UTF-8 BOM
             if (cont >= 0) {
                 current.lines().add(raw);
                 cont = continuationState(raw, cont == 1);

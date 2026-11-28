@@ -625,4 +625,99 @@ class ErgonomicsTest {
         assertEquals(Optional.of("refs/heads/main"), repo.config("branch.main.merge", Map.of()));
         assertEquals(Optional.of("line1  remote = not-a-key"), repo.config("branch.main.description", Map.of()));
     }
+
+    @Test void openRepositoryHonorsLocalConfigIncludesAndIncludeIf() throws Exception {
+        // Normal worktree repository created with real git whose .git/config includes another file
+        Path normal = Files.createDirectories(tmp.resolve("open-normal"));
+        git(normal, "init", "-b", "main");
+        writeFile(tmp, "shared.gitconfig", "[custom]\n\tfromShared = yes\n");
+        Path normalConfig = normal.resolve(".git/config");
+        String baseNormalConfig = Files.readString(normalConfig);
+        Files.writeString(normalConfig, baseNormalConfig + "[include]\n\tpath = ../../shared.gitconfig\n");
+        Repository opened = Repository.open(normal);
+        assertFalse(opened.isBare());
+        assertEquals(Optional.of("yes"), opened.config("custom.fromShared", Map.of()));
+
+        // Included core.worktree makes open fail with the existing message
+        writeFile(normal.resolve(".git"), "wt.cfg", "[core]\n\tworktree = ../other\n");
+        Files.writeString(normalConfig, baseNormalConfig + "[include]\n\tpath = wt.cfg\n");
+        IOException wtErr = assertThrows(IOException.class, () -> Repository.open(normal));
+        assertEquals("Unsupported repository format or custom core.worktree", wtErr.getMessage());
+
+        // Included core.repositoryformatversion = 1 makes open fail (and include position is honored)
+        writeFile(normal.resolve(".git"), "fmt1.cfg", "[core]\n\trepositoryformatversion = 1\n");
+        Files.writeString(normalConfig, baseNormalConfig + "[include]\n\tpath = fmt1.cfg\n");
+        IOException fmtErr = assertThrows(IOException.class, () -> Repository.open(normal));
+        assertEquals("Unsupported repository format or custom core.worktree", fmtErr.getMessage());
+        Files.writeString(normalConfig, "[include]\n\tpath = fmt1.cfg\n" + baseNormalConfig);
+        assertFalse(Repository.open(normal).isBare()); // later inline repositoryformatversion = 0 wins
+
+        // Conditional includeIf (gitdir, gitdir/i, onbranch) is evaluated against admin/HEAD during open
+        Files.writeString(normalConfig, baseNormalConfig
+                + "[includeIf \"gitdir:nonexistent/\"]\n\tpath = wt.cfg\n"
+                + "[includeIf \"onbranch:other\"]\n\tpath = fmt1.cfg\n");
+        assertFalse(Repository.open(normal).isBare());
+
+        Files.writeString(normalConfig, baseNormalConfig + "[includeIf \"gitdir/i:OPEN-NORMAL/\"]\n\tpath = wt.cfg\n");
+        assertEquals("Unsupported repository format or custom core.worktree",
+                assertThrows(IOException.class, () -> Repository.open(normal)).getMessage());
+
+        Files.writeString(normalConfig, baseNormalConfig + "[includeIf \"onbranch:main\"]\n\tpath = fmt1.cfg\n");
+        assertEquals("Unsupported repository format or custom core.worktree",
+                assertThrows(IOException.class, () -> Repository.open(normal)).getMessage());
+
+        // Included core.bare = true is honored when opening a git dir (same as inline bare)
+        Path bareGit = Files.createDirectories(tmp.resolve("open-bare.git"));
+        git(bareGit, "init", "--bare", "-b", "main");
+        Path bareConfig = bareGit.resolve("config");
+        writeFile(bareGit, "bare-true.cfg", "[core]\n\tbare = tr\\\nue\n");
+        Files.writeString(bareConfig, "[core]\n\trepositoryformatversion = 0\n[include]\n\tpath = bare-tr\\\nue.cfg\n");
+        Repository bareRepo = Repository.open(bareGit);
+        assertTrue(bareRepo.isBare());
+        assertTrue(Layout.open(bareGit).isBareCommon());
+
+        // Valueless bare in an include means true; empty value means false; invalid value throws "Invalid core.bare"
+        writeFile(bareGit, "bare-valueless.cfg", "[core]\n\tbare\n");
+        Files.writeString(bareConfig, "[core]\n\trepositoryformatversion = 0\n\tbare = false\n[include]\n\tpath = bare-valueless.cfg\n");
+        assertTrue(Repository.open(bareGit).isBare());
+
+        writeFile(bareGit, "bare-empty.cfg", "[core]\n\tbare =\n");
+        Files.writeString(bareConfig, "[core]\n\trepositoryformatversion = 0\n\tbare = true\n[include]\n\tpath = bare-empty.cfg\n");
+        assertEquals("Open the worktree root, not its metadata directory",
+                assertThrows(IOException.class, () -> Repository.open(bareGit)).getMessage());
+
+        writeFile(bareGit, "bare-bad.cfg", "[core]\n\tbare = maybe\n");
+        Files.writeString(bareConfig, "[core]\n\trepositoryformatversion = 0\n[include]\n\tpath = bare-bad.cfg\n");
+        assertEquals("Invalid core.bare",
+                assertThrows(IOException.class, () -> Repository.open(bareGit)).getMessage());
+
+        // Include cycle in repository config fails open with depth limit error
+        Files.writeString(normalConfig, baseNormalConfig + "[include]\n\tpath = config\n");
+        IOException cycleErr = assertThrows(IOException.class, () -> Repository.open(normal));
+        assertTrue(cycleErr.getMessage().toLowerCase(Locale.ROOT).contains("depth"), cycleErr.getMessage());
+
+        // config.worktree does not affect open's repository format / core.worktree check
+        Files.writeString(normalConfig, baseNormalConfig + "[extensions]\n\tworktreeConfig = true\n");
+        writeFile(normal.resolve(".git"), "config.worktree", "[core]\n\tworktree = ../ignored\n\trepositoryformatversion = 1\n");
+        assertFalse(Repository.open(normal).isBare());
+
+        // An include setting version 0 cannot hide Git's inline version 1
+        writeFile(normal.resolve(".git"), "fmt0.cfg", "[core]\n\trepositoryformatversion = 0\n");
+        Files.writeString(normalConfig, baseNormalConfig.replace("repositoryformatversion = 0", "repositoryformatversion = 1")
+                + "[include]\n\tpath = fmt0.cfg\n");
+        assertThrows(IOException.class, () -> Repository.open(normal));
+
+        // A UTF-8 BOM before the first section of an included file does not hide its keys
+        Files.writeString(normal.resolve(".git/bom.cfg"), "\uFEFF[core]\n\tworktree = ../other\n");
+        Files.writeString(normalConfig, baseNormalConfig + "[include]\n\tpath = bom.cfg\n");
+        assertThrows(IOException.class, () -> Repository.open(normal));
+
+        // A linked worktree's onbranch: include cannot make the common repository look bare
+        Files.writeString(normalConfig, baseNormalConfig);
+        git(normal, "commit", "--allow-empty", "-q", "-m", "c");
+        git(normal, "worktree", "add", "-q", "-b", "topic", "../open-topic");
+        writeFile(normal.resolve(".git"), "bare.cfg", "[core]\n\tbare = true\n");
+        Files.writeString(normalConfig, baseNormalConfig + "[includeIf \"onbranch:topic\"]\n\tpath = bare.cfg\n");
+        assertFalse(Layout.open(tmp.resolve("open-topic")).isBareCommon());
+    }
 }
