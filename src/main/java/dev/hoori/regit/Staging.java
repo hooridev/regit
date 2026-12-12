@@ -52,34 +52,33 @@ final class Staging {
             var entries = extractStage0(all);
             var conflicts = extractConflicts(all);
             var ignore = new IgnoreRules(layout);
-            for (String target : targets) {
-                if (target.isEmpty()) continue;
-                Path file = stagingPath(work, target);
-                boolean dir = Files.isDirectory(file, NOFOLLOW_LINKS);
-                boolean tracked = entries.containsKey(target) || conflicts.containsKey(target);
-                if (!dir && !tracked && ignore.excludes(file, false)) {
-                    throw new IOException("Ignored path: " + target);
-                }
-            }
+            var directories = new ArrayList<String>();
+            var files = new LinkedHashSet<String>();
             for (String target : targets) {
                 if (target.isEmpty()) {
-                    stageAllUnlocked(work, entries, conflicts, ignore, List.of());
+                    directories.add(target);
                     continue;
                 }
-                Path file = work.resolve(target);
+                Path file = stagingPath(work, target);
                 if (Files.isDirectory(file, NOFOLLOW_LINKS)) {
-                    stageAllUnlocked(work, entries, conflicts, ignore, List.of(target));
-                } else {
-                    var inspected = stage(work, target, entries.get(target));
-                    boolean hadConflict = conflicts.remove(target) != null;
-                    if (inspected != null) {
-                        putEntry(entries, target, inspected);
-                    } else if (entries.remove(target) == null && !hadConflict) {
-                        var removed = removeTrackedUnder(entries, target);
-                        if (!removed) throw new IOException("Unknown path: " + target);
-                    }
+                    directories.add(target);
+                    continue;
+                }
+                boolean tracked = entries.containsKey(target) || conflicts.containsKey(target);
+                if (!tracked && ignore.excludes(file, false)) throw new IOException("Ignored path: " + target);
+                files.add(target);
+            }
+            // Validate every explicit file, even when another argument selects its parent.
+            for (String target : files) {
+                var inspected = stage(work, target, entries.get(target));
+                boolean hadConflict = conflicts.remove(target) != null;
+                if (inspected != null) {
+                    putEntry(entries, target, inspected);
+                } else if (entries.remove(target) == null && !hadConflict && !removeTrackedUnder(entries, target)) {
+                    throw new IOException("Unknown path: " + target);
                 }
             }
+            if (!directories.isEmpty()) stageAllUnlocked(work, entries, conflicts, ignore, directories);
             lock.publish(Index.encodeRecords(layout, db, mergeStage0AndConflicts(entries, conflicts)));
         }
     }
@@ -104,8 +103,9 @@ final class Staging {
             List<Index.EntryRecord> all = Index.readAll(layout.index());
             var entries = extractStage0(all);
             var conflicts = extractConflicts(all);
-            stageUpdatedUnlocked(work, entries, filters);
-            resolveMatchingConflicts(work, entries, conflicts, filters);
+            var selected = roots(filters);
+            stageUpdatedUnlocked(work, entries, selected);
+            resolveMatchingConflicts(work, entries, conflicts, selected);
             lock.publish(Index.encodeRecords(layout, db, mergeStage0AndConflicts(entries, conflicts)));
         }
     }
@@ -138,7 +138,7 @@ final class Staging {
     }
 
     /** Stage tracked updates inside an already-locked commit index map (used by {@code commit -a}). */
-    void stageUpdatedUnlocked(WorkingTree work, Map<String, Index.EntryRecord> entries, List<String> filters)
+    void stageUpdatedUnlocked(WorkingTree work, Map<String, Index.EntryRecord> entries, Set<String> filters)
             throws IOException {
         var existingPaths = new ArrayList<>(entries.keySet());
         for (String path : existingPaths) {
@@ -155,23 +155,18 @@ final class Staging {
     private void stageAllUnlocked(WorkingTree work, TreeMap<String, Index.EntryRecord> entries,
                                   Map<String, List<Index.EntryRecord>> conflicts,
                                   IgnoreRules ignore, List<String> filters) throws IOException {
-        // 1. Update or remove all matching tracked entries and resolve matching conflicts
-        stageUpdatedUnlocked(work, entries, filters);
-        resolveMatchingConflicts(work, entries, conflicts, filters);
+        var roots = roots(filters);
 
-        // 2. Walk working tree and stage all matching non-ignored untracked regular files
+        // Tracked changes (including deletions and conflicts) do not depend on directory discovery or ignores.
+        stageUpdatedUnlocked(work, entries, roots);
+        resolveMatchingConflicts(work, entries, conflicts, roots);
+
         Path root = layout.root();
-        var trackedDirs = new HashSet<Path>();
-        for (String name : entries.keySet()) {
-            Path dir = root.resolve(name).getParent();
-            while (!dir.equals(root) && trackedDirs.add(dir)) dir = dir.getParent();
-        }
-        Files.walkFileTree(root, new SimpleFileVisitor<>() {
+        var visitor = new SimpleFileVisitor<Path>() {
             @Override public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) throws IOException {
                 if (dir.equals(root)) return FileVisitResult.CONTINUE;
                 if (dir.getFileName().toString().equalsIgnoreCase(".git")) return FileVisitResult.SKIP_SUBTREE;
-                if (!trackedDirs.contains(dir) && ignore.excludes(dir, true)) return FileVisitResult.SKIP_SUBTREE;
-                if (work.insideNestedRepository(dir)) return FileVisitResult.SKIP_SUBTREE;
+                if (work.insideNestedRepository(dir) || ignore.excludes(dir, true)) return FileVisitResult.SKIP_SUBTREE;
                 return FileVisitResult.CONTINUE;
             }
 
@@ -179,7 +174,6 @@ final class Staging {
                 if (file.getFileName().toString().equalsIgnoreCase(".git")) return FileVisitResult.CONTINUE;
                 if (!attrs.isRegularFile()) return FileVisitResult.CONTINUE;
                 String rel = root.relativize(file).toString().replace(file.getFileSystem().getSeparator(), "/");
-                if (!matchesFilter(rel, filters)) return FileVisitResult.CONTINUE;
                 if (entries.containsKey(rel) || conflicts.containsKey(rel)) return FileVisitResult.CONTINUE;
                 if (ignore.excludes(file, false)) return FileVisitResult.CONTINUE;
                 var inspected = stage(work, rel, null);
@@ -188,12 +182,21 @@ final class Staging {
                 }
                 return FileVisitResult.CONTINUE;
             }
-        });
+        };
+        if (roots.isEmpty()) {
+            Files.walkFileTree(root, visitor);
+        } else {
+            for (String path : roots) {
+                Path start = work.resolve(path);
+                if (work.insideNestedRepository(start.getParent()) || Files.notExists(start, NOFOLLOW_LINKS)) continue;
+                Files.walkFileTree(start, visitor);
+            }
+        }
     }
 
     private static void resolveMatchingConflicts(WorkingTree work, TreeMap<String, Index.EntryRecord> entries,
                                                  Map<String, List<Index.EntryRecord>> conflicts,
-                                                 List<String> filters) throws IOException {
+                                                 Set<String> filters) throws IOException {
         for (String path : new ArrayList<>(conflicts.keySet())) {
             if (!matchesFilter(path, filters)) continue;
             conflicts.remove(path);
@@ -258,10 +261,21 @@ final class Staging {
         return true;
     }
 
-    private static boolean matchesFilter(String path, List<String> filters) {
-        if (filters.isEmpty()) return true;
-        for (String filter : filters) {
-            if (filter.isEmpty() || path.equals(filter) || path.startsWith(filter + "/")) return true;
+    /** Empty means the entire worktree. A selected parent already covers every descendant. */
+    private static Set<String> roots(List<String> filters) {
+        if (filters.isEmpty() || filters.contains("")) return Set.of();
+        var roots = new LinkedHashSet<>(filters);
+        roots.removeIf(path -> hasParent(path, roots));
+        return roots;
+    }
+
+    private static boolean matchesFilter(String path, Set<String> filters) {
+        return filters.isEmpty() || filters.contains(path) || hasParent(path, filters);
+    }
+
+    private static boolean hasParent(String path, Set<String> filters) {
+        for (int end = path.indexOf('/'); end >= 0; end = path.indexOf('/', end + 1)) {
+            if (filters.contains(path.substring(0, end))) return true;
         }
         return false;
     }

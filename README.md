@@ -24,6 +24,16 @@ Run `mvn clean verify` with JDK 25 and Maven. The integration tests require a Gi
 
 Run `mvn -f pom-all.xml clean verify` to build both the core and the optional `dev.hoori.regit:regit-ssh` adapter. The SSH integration test uses `ssh`, `ssh-keygen` and a temporary loopback server with its own keys. It skips when `/usr/sbin/sshd` is unavailable.
 
+### Local performance measurements
+
+After building the core, run the standalone workload with JDK 25.
+
+```sh
+java --class-path target/classes benchmarks/Workflows.java 1000 250
+```
+
+The arguments set the number of untracked files outside the selected directories and the number of linear commits. The workload creates a temporary repository with two tracked files. It times repeated staging of the unchanged `src` and `docs` directories, full status, the first 50 log entries and the entire history. Each result is the median of 15 iterations after five warmups. Setup and cleanup are outside the timed sections. Compare builds on the same machine and filesystem. These warm-cache timings do not predict cold starts or performance on packed repositories.
+
 ## One branch per agent
 
 ```java
@@ -57,7 +67,9 @@ Use `repo.getCommit(revision)` (or `repo.getCommit(branch)`) to inspect an indiv
 
 A `Branch` identifies a local ref by repository and name. Obtain one from `createBranch(name)`, `currentBranch()`, `branch(name)` or `localBranches()`. All worktrees of the repository can use it. `merge(branch, ...)` follows that named ref, while `merge(agent, ...)` follows the branch currently checked out by the agent. Deleting and recreating a branch under the same name makes an existing handle refer to the recreated ref.
 
-Stage exact repository-relative file names. Staging a missing tracked file records deletion. Commits consume the index and store the supplied message verbatim. Include the trailing newline for parity with an ordinary `git commit -m`. The author and committer carry explicit timestamps and numeric UTC offsets.
+Use `repo.stage(Path.of("src"), Path.of("docs"))` to stage selected directories together. Discovery visits each selected subtree once, including when selections overlap. Tracked deletions come from the index. Regit can still recheck tracked files outside the selection when their cached file information is unreliable.
+
+The string overload of `stage` takes exact repository-relative file names. Staging a missing tracked file records deletion. Commits consume the index and store the supplied message verbatim. Include the trailing newline for parity with an ordinary `git commit -m`. The author and committer carry explicit timestamps and numeric UTC offsets.
 
 A single `repo.status()` reports changes ready to commit in `staged()`, local edits in `unstaged()`, new paths in `untracked()` and unmerged paths in `conflicts()`. A file edited after staging can occur in both change maps. Both `status.isClean()` and `repo.isClean()` count unresolved conflicts. An untracked nested repository or linked worktree appears as one directory ending in `/`. Recursive staging skips its contents and explicit staging of a file inside it fails.
 

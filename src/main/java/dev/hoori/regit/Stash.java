@@ -78,7 +78,7 @@ final class Stash {
                 try { return Files.isDirectory(work.resolve(path), NOFOLLOW_LINKS); }
                 catch (IOException e) { return false; }
             });
-            new Staging(layout, db).stageUpdatedUnlocked(work, worktreeRecords, List.of());
+            new Staging(layout, db).stageUpdatedUnlocked(work, worktreeRecords, Set.of());
             var worktreeFiles = new HashMap<String, Entry>(worktreeRecords.size());
             for (var e : worktreeRecords.entrySet()) {
                 worktreeFiles.put(e.getKey(), e.getValue().entry());
