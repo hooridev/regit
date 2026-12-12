@@ -88,6 +88,8 @@ MergeResult ff = repo.pull(origin, MergeOptions.defaults().fastForwardOnly());
 MergeResult explicit = repo.pull("origin", Identity.now("Alix", "alix@example.org"));
 ```
 
+Pull requires the target branch to be present in the current fetch. If the remote has deleted it, pull raises `IOException` and leaves the current branch and working files unchanged. Without pruning, the old tracking ref can still be inspected locally. After pruning, `repo.branchTracking()` still reports the configured upstream with `gone() == true` and `formatShort()` returning `[gone]`. An unconfigured upstream returns `Optional.empty()`.
+
 ## Smart HTTP with Custom `HttpClient` (Auth & TLS)
 
 Your application keeps full control over authentication, proxies, timeouts, and TLS configuration via the standard `java.net.http.HttpClient`:

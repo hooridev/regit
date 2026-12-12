@@ -448,7 +448,7 @@ public final class Repository {
 
     /** True when the working tree has no staged, unstaged, untracked, or conflicted files. */
     public boolean isClean() throws IOException {
-        return status().isClean() && conflictedFiles().isEmpty();
+        return status().isClean();
     }
 
     /** Paths with unresolved merge/rebase conflicts in the index (stages 1..3). */
@@ -1520,7 +1520,7 @@ public final class Repository {
     /** Fetch from a configured remote with options (e.g. {@code FetchOptions.defaults().prune()}). */
     public FetchResult fetch(Remote remote, FetchOptions options) throws IOException {
         String name = Objects.requireNonNull(remote).nameIn(layout);
-        return change(Lifecycle.Operation.FETCH, name, () -> Remotes.fetch(layout, db, remote, options));
+        return change(Lifecycle.Operation.FETCH, name, () -> Remotes.fetch(layout, db, remote, options).result());
     }
 
     /** Fetch all branches from a named remote (e.g. {@code "origin"}). */
@@ -1589,16 +1589,17 @@ public final class Repository {
     public MergeResult pull(Remote remote, Identity who, FetchOptions fetchOptions, MergeOptions mergeOptions)
             throws IOException {
         String remoteName = Objects.requireNonNull(remote, "remote").nameIn(layout);
-        String current = branch();
         return change(Lifecycle.Operation.PULL, remoteName, () -> {
-            Remotes.fetch(layout, db, remote, fetchOptions);
+            String current = branch();
             String remoteBranchName = GitConfig.upstream(layout, current)
                     .filter(u -> u.remote().equals(remoteName))
                     .map(GitConfig.Upstream::branch)
                     .orElse(current);
-            RemoteBranch target = remoteBranch(remoteName, remoteBranchName);
-            String targetId = new Revisions(layout, db).resolveRemoteBranch(target);
-            return Merges.merge(layout, db, trees, contentMerge, targetId, target.fullName(), who, null, mergeOptions);
+            var fetched = Remotes.fetch(layout, db, remote, fetchOptions);
+            String targetId = fetched.heads().get(remoteBranchName);
+            String target = remoteName + "/" + remoteBranchName;
+            if (targetId == null) throw new IOException("Missing remote branch: " + target);
+            return Merges.merge(layout, db, trees, contentMerge, targetId, target, who, null, mergeOptions);
         });
     }
 

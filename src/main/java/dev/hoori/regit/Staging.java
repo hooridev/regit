@@ -26,7 +26,7 @@ final class Staging {
             var conflicts = extractConflicts(all);
             var ignore = new IgnoreRules(layout);
             for (String path : paths) {
-                Path file = work.resolve(path);
+                Path file = stagingPath(work, path);
                 boolean tracked = entries.containsKey(path) || conflicts.containsKey(path);
                 if (!tracked && ignore.excludes(file, Files.isDirectory(file, NOFOLLOW_LINKS)))
                     throw new IOException("Ignored path: " + path);
@@ -54,7 +54,7 @@ final class Staging {
             var ignore = new IgnoreRules(layout);
             for (String target : targets) {
                 if (target.isEmpty()) continue;
-                Path file = work.resolve(target);
+                Path file = stagingPath(work, target);
                 boolean dir = Files.isDirectory(file, NOFOLLOW_LINKS);
                 boolean tracked = entries.containsKey(target) || conflicts.containsKey(target);
                 if (!dir && !tracked && ignore.excludes(file, false)) {
@@ -118,7 +118,7 @@ final class Staging {
             var ignore = new IgnoreRules(layout);
             var toAdd = new ArrayList<String>();
             for (String path : paths) {
-                Path file = work.resolve(path);
+                Path file = stagingPath(work, path);
                 if (Files.notExists(file, NOFOLLOW_LINKS)) throw new IOException("Unknown path: " + path);
                 if (!Files.isRegularFile(file, NOFOLLOW_LINKS)) throw new IOException("Expected regular file: " + path);
                 if (entries.containsKey(path)) continue; // Already tracked; git add -N leaves tracked entries untouched
@@ -171,6 +171,7 @@ final class Staging {
                 if (dir.equals(root)) return FileVisitResult.CONTINUE;
                 if (dir.getFileName().toString().equalsIgnoreCase(".git")) return FileVisitResult.SKIP_SUBTREE;
                 if (!trackedDirs.contains(dir) && ignore.excludes(dir, true)) return FileVisitResult.SKIP_SUBTREE;
+                if (work.insideNestedRepository(dir)) return FileVisitResult.SKIP_SUBTREE;
                 return FileVisitResult.CONTINUE;
             }
 
@@ -206,10 +207,16 @@ final class Staging {
      * so the index write need not hash the file again.
      */
     private static Index.EntryRecord stage(WorkingTree work, String path, Index.EntryRecord known) throws IOException {
-        Index.Stat stat = Index.Stat.of(work.resolve(path));
+        Index.Stat stat = Index.Stat.of(stagingPath(work, path));
         if (known != null && known.unchanged(stat)) return known;
         Entry entry = work.inspect(path, true);
         return entry == null ? null : new Index.EntryRecord(path, entry, 0, false, stat);
+    }
+
+    private static Path stagingPath(WorkingTree work, String path) throws IOException {
+        Path file = work.resolve(path);
+        if (work.insideNestedRepository(file.getParent())) throw new IOException("Path inside nested repository: " + path);
+        return file;
     }
 
     private static TreeMap<String, Index.EntryRecord> extractStage0(List<Index.EntryRecord> all) {

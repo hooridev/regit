@@ -5,12 +5,25 @@ import java.nio.channels.Channels;
 import java.nio.file.*;
 import java.nio.file.attribute.*;
 import java.util.*;
+import static dev.hoori.regit.GitFiles.Lock;
 import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 
 final class WorkingTree {
     private final Path root;
     private final ObjectsDb db;
+    private final Map<Path, Boolean> nested = new HashMap<>();
     WorkingTree(Path root, ObjectsDb db) { this.root = root; this.db = db; }
+    /** Cache directory boundaries for this operation. A linked checkout has a .git file instead of a directory. */
+    boolean insideNestedRepository(Path directory) {
+        if (directory.equals(root)) return false;
+        Boolean known = nested.get(directory);
+        if (known != null) return known;
+        boolean result = Files.exists(directory.resolve(".git"), NOFOLLOW_LINKS)
+                || insideNestedRepository(directory.getParent());
+        nested.put(directory, result);
+        return result;
+    }
+
     Path resolve(String name) throws IOException {
         GitFiles.path(name);
         Path file = root.resolve(name);
@@ -45,6 +58,83 @@ final class WorkingTree {
     @FunctionalInterface interface Publish { void run() throws IOException; }
     /** Gets the stat of each file the checkout wrote, so the index write need not rehash it. */
     @FunctionalInterface interface PublishWritten { void run(Map<String, Index.Stat> written) throws IOException; }
+
+    /** Keep marker blobs and rollback copies of unresolved files out of the repository's object store. */
+    private final class ConflictFiles implements AutoCloseable {
+        private Path directory;
+        private WorkingTree work = WorkingTree.this;
+
+        WorkingTree temporary() throws IOException {
+            if (directory == null) {
+                directory = Files.createTempDirectory("regit-conflicts-");
+                Files.createDirectory(directory.resolve("objects"));
+                work = new WorkingTree(root, new ObjectsDb(directory, db));
+            }
+            return work;
+        }
+
+        @Override public void close() throws IOException {
+            if (directory == null) return;
+            try (var files = Files.walk(directory)) {
+                for (Path path : files.sorted(Comparator.reverseOrder()).toList()) Files.delete(path);
+            }
+        }
+    }
+
+    /** A conflict has one file on disk but up to three entries in the index. Check out both in one delta. */
+    void checkoutIndex(Layout layout, Map<String, Entry> from, ThreeWay.Outcome outcome,
+                       boolean keepResolveUndo, Publish publish) throws IOException {
+        try (var index = new Lock(layout.index()); var conflicts = new ConflictFiles()) {
+            var staged = Index.readStage0(layout.index());
+            if (!Index.matches(staged, from)) throw new IOException("Index contains staged changes");
+            var files = outcome.hasConflicts() ? new HashMap<>(outcome.resolved()) : outcome.resolved();
+            for (var item : outcome.conflicts().entrySet()) {
+                var conflict = item.getValue();
+                int mode = (conflict.ours() != null ? conflict.ours() : conflict.theirs()).mode();
+                String hash = conflicts.temporary().db.put("blob", conflict.worktreeContent());
+                files.put(item.getKey(), new Entry(mode, hash));
+            }
+            conflicts.work.checkout(from, files, staged, written -> {
+                var records = Index.combineWithConflicts(outcome.resolved(), outcome.conflicts(), written);
+                publishIndex(layout, index, Index.encodeWithTrees(layout, db, records, keepResolveUndo).bytes(), publish);
+            });
+        }
+    }
+
+    /** Restore only the index delta and unresolved paths. Unrelated worktree edits stay in place. */
+    void abort(Layout layout, Map<String, Entry> target, Publish publish) throws IOException {
+        try (var index = new Lock(layout.index()); var conflicts = new ConflictFiles()) {
+            var from = new HashMap<String, Entry>();
+            var staged = new HashMap<String, Index.EntryRecord>();
+            for (var record : Index.readAll(layout.index())) {
+                String path = record.path();
+                if (record.stage() == 0) {
+                    if (record.intentToAdd()) throw new IOException("Intent-to-add during abort: " + path);
+                    from.put(path, record.entry());
+                    staged.put(path, record);
+                } else if (!from.containsKey(path)) {
+                    // No stage 0 exists to roll back to. Save the actual conflict file before replacing it.
+                    Entry current = conflicts.temporary().inspect(path, true);
+                    if (current != null) from.put(path, current);
+                }
+            }
+            conflicts.work.checkout(from, target, staged, written ->
+                    publishIndex(layout, index, Index.encode(layout, db, target, written), publish));
+        }
+    }
+
+    private static void publishIndex(Layout layout, Lock index, byte[] bytes, Publish publish) throws IOException {
+        byte[] backup = Files.exists(layout.index()) ? Files.readAllBytes(layout.index()) : null;
+        index.publish(bytes);
+        try { publish.run(); }
+        catch (IOException failure) {
+            try (var restore = new Lock(layout.index())) {
+                if (backup == null) Files.delete(layout.index());
+                else restore.publish(backup);
+            }
+            throw failure;
+        }
+    }
 
     /** Preflight the entire delta, then journal each successful replacement for rollback. */
     void checkout(Map<String, Entry> from, Map<String, Entry> to,
@@ -156,7 +246,7 @@ final class WorkingTree {
     }
 
     /**
-     * Force-reset tracked files to {@code to} (used by merge/rebase conflict checkout and {@code --abort}); returns
+     * Force-reset tracked files to {@code to} (used by stash after preflight); returns
      * the stat of each written file.
      */
     Map<String, Index.Stat> forceReset(Set<String> previouslyTracked, Map<String, Entry> to) throws IOException {

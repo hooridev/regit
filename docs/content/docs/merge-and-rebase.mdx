@@ -58,11 +58,13 @@ if (result.isConflicted()) {
 }
 ```
 
+A conflict pause checks for untracked files that would be overwritten before writing markers or changing the index. Unrelated unstaged edits survive a conflicted merge and its abort. If a new file blocks a rebase continuation or abort, move that file aside and retry. The rebase stays paused.
+
 ### Aborting a Merge (`git merge --abort`)
 
 ```java title="AbortMerge.java"
 if (repo.isMergeInProgress()) {
-    repo.abortMerge(); // Restores HEAD, index, and working tree cleanly
+    repo.abortMerge(); // Restores the affected paths and clears merge state
 }
 ```
 

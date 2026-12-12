@@ -21,6 +21,40 @@ class RemoteFetchPushTest {
         Files.writeString(file, content);
     }
 
+    @Test void pullRequiresAdvertisedUpstreamEvenWhenTrackingRefStillExists() throws Exception {
+        Path server = tmp.resolve("central.git");
+        Repository.initBare(server);
+        Path root = tmp.resolve("work");
+        Repository repo = Repository.init(root).withAuthor(WHO);
+        Remote origin = repo.addRemote("origin", server);
+        writeFile(root, "doc", "base\n");
+        repo.stageAll();
+        Commit base = repo.commit("base\n");
+        repo.push(origin);
+        repo.push(origin, repo.currentBranch(), "other", PushOptions.defaults().setUpstream());
+        assertEquals(MergeResult.Status.ALREADY_UP_TO_DATE, repo.pull(origin).status());
+
+        Repository peer = Repository.init(tmp.resolve("peer")).withAuthor(WHO);
+        peer.pull(server, "other", WHO, "get base\n");
+        writeFile(tmp.resolve("peer"), "doc", "remote\n");
+        Commit advanced = peer.commitAll("advance\n");
+        peer.push(server, "other");
+        repo.fetch(origin);
+        peer.push(server, "other", PushOptions.defaults().delete());
+        assertThrows(IOException.class, () -> repo.pull(origin));
+        assertEquals(advanced.id(), repo.resolve("origin/other"));
+        assertFalse(repo.branchTracking().orElseThrow().gone());
+        assertEquals(Optional.of(base.id()), repo.head());
+        assertEquals("base\n", Files.readString(root.resolve("doc")));
+        repo.fetch(origin, FetchOptions.defaults().prune());
+        assertTrue(repo.branchTracking().orElseThrow().gone());
+        assertEquals("[gone]", repo.branchTracking().orElseThrow().formatShort());
+        assertTrue(git(root, "status", "-sb").contains("[gone]"));
+        peer.push(server, "other");
+        assertEquals(MergeResult.Status.FAST_FORWARD, repo.pull(origin).status());
+        assertEquals("", repo.branchTracking().orElseThrow().formatShort());
+    }
+
     @Test void fetchPruneTrackingAndPushOptionsOnLocalRemoteMatchGit() throws Exception {
         Path bare = tmp.resolve("central.git");
         Repository.initBare(bare, "main");
@@ -210,6 +244,10 @@ class RemoteFetchPushTest {
             // Delete remote branch over HTTP + prune on repoB
             repoA.push(originA, feature, "feature", PushOptions.defaults().delete().httpClient(httpClient));
             assertFalse(Repository.open(bare).branches().contains("feature"));
+
+            repoB.checkoutNewBranch("feature", repoB.remoteBranch("origin", "feature"));
+            assertThrows(IOException.class, () -> repoB.pull(originB, WHO));
+            assertEquals(Optional.of(f1.id()), repoB.head());
 
             FetchResult pruned = repoB.fetch(originB, FetchOptions.defaults().prune().httpClient(httpClient));
             assertEquals(1, pruned.pruned().size());

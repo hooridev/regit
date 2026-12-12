@@ -61,23 +61,19 @@ final class Merges {
                     baseMap, oursMap, theirsMap, "HEAD", sourceLabel, options.isAllowConflicts());
 
             String mergeMsg = message != null ? message : ("Merge " + sourceLabel + "\n");
-            if (outcome.hasConflicts()) {
-                writeConflictState(layout, db, work, oursMap, outcome, old, sourceId, mergeMsg);
-                return MergeResult.of(MergeResult.Status.CONFLICTED, Optional.empty(), outcome.conflicts().keySet());
-            }
-
-            if (options.isNoCommit()) {
-                checkoutAndPublish(layout, db, trees, work, old, outcome.resolved(), () -> {
+            if (outcome.hasConflicts() || options.isNoCommit()) {
+                work.checkoutIndex(layout, oursMap, outcome, false, () -> {
                     Files.writeString(layout.admin().resolve("ORIG_HEAD"), old + "\n");
-                    Files.writeString(layout.admin().resolve("MERGE_HEAD"), sourceId + "\n");
                     Files.writeString(layout.admin().resolve("MERGE_MSG"), mergeMsg);
+                    Files.writeString(layout.admin().resolve("MERGE_HEAD"), sourceId + "\n");
                 });
-                return MergeResult.of(MergeResult.Status.STAGED_NO_COMMIT, Optional.empty(), Set.of());
+                return MergeResult.of(outcome.hasConflicts() ? MergeResult.Status.CONFLICTED : MergeResult.Status.STAGED_NO_COMMIT,
+                        Optional.empty(), outcome.conflicts().keySet());
             }
 
             String tip = new Revision(trees.write(outcome.resolved()), List.of(old, sourceId),
                     who.header(), mergeMsg).write(db, who);
-            checkoutAndPublish(layout, db, trees, work, old, tip, () -> publishHead(head, ref, tip));
+            work.checkoutIndex(layout, oursMap, outcome, false, () -> publishHead(head, ref, tip));
             return MergeResult.of(MergeResult.Status.MERGED,
                     Optional.of(Revision.parse(db.read(tip, "commit")).toCommit(tip)), Set.of());
         }
@@ -88,18 +84,13 @@ final class Merges {
         Path mergeHead = layout.admin().resolve("MERGE_HEAD");
         if (!Files.exists(mergeHead)) throw new IOException("There is no merge to abort");
         var work = new WorkingTree(layout.root(), db);
-        try (var index = new Lock(layout.index())) {
-            String headId = new Revisions(layout, db).resolveHeadOptional();
-            Map<String, Entry> headFiles = snapshot(db, trees, headId);
-            var tracked = new HashSet<String>(headFiles.keySet());
-            for (Index.EntryRecord rec : Index.readAll(layout.index())) tracked.add(rec.path());
-            var written = work.forceReset(tracked, headFiles);
-            index.publish(Index.encode(layout, db, headFiles, written));
+        String headId = new Revisions(layout, db).resolveHeadOptional();
+        work.abort(layout, snapshot(db, trees, headId), () -> {
             Files.deleteIfExists(mergeHead);
             Files.deleteIfExists(layout.admin().resolve("MERGE_MSG"));
             Files.deleteIfExists(layout.admin().resolve("MERGE_MODE"));
             Files.deleteIfExists(layout.admin().resolve("ORIG_HEAD"));
-        }
+        });
     }
 
     /** Materialize stage 2 ({@code --ours}) or stage 3 ({@code --theirs}) into the working tree. */
@@ -119,40 +110,6 @@ final class Merges {
         }
     }
 
-    private static void writeConflictState(Layout layout, ObjectsDb db, WorkingTree work, Map<String, Entry> oursMap,
-                                           ThreeWay.Outcome outcome, String oldHead, String mergeHead,
-                                           String mergeMsg) throws IOException {
-        try (var index = new Lock(layout.index())) {
-            var staged = Index.readStage0(layout.index());
-            if (!Index.matches(staged, oursMap)) throw new IOException("Index contains staged changes");
-            // Preflight clean working files for all modified/deleted paths before mutating
-            var touched = new HashSet<String>(oursMap.keySet());
-            touched.addAll(outcome.resolved().keySet());
-            touched.addAll(outcome.conflicts().keySet());
-            for (String path : touched) {
-                Entry old = oursMap.get(path);
-                if (old != null && (!Objects.equals(old, outcome.resolved().get(path)) || outcome.conflicts().containsKey(path))) {
-                    work.requireClean(path, old, staged.get(path));
-                }
-            }
-            // Apply resolved entries and remove deleted entries
-            var trackedToReset = new HashSet<String>(oursMap.keySet());
-            trackedToReset.removeAll(outcome.conflicts().keySet());
-            var written = work.forceReset(trackedToReset, outcome.resolved());
-            for (var e : outcome.conflicts().entrySet()) {
-                ThreeWay.Conflict c = e.getValue();
-                int mode = c.ours() != null ? c.ours().mode()
-                        : (c.theirs() != null ? c.theirs().mode() : Entry.FILE);
-                work.writeRaw(e.getKey(), c.worktreeContent(), mode);
-            }
-            index.publish(Index.encodeWithTrees(layout, db,
-                    Index.combineWithConflicts(outcome.resolved(), outcome.conflicts(), written), false).bytes());
-            Files.writeString(layout.admin().resolve("ORIG_HEAD"), oldHead + "\n");
-            Files.writeString(layout.admin().resolve("MERGE_HEAD"), mergeHead + "\n");
-            Files.writeString(layout.admin().resolve("MERGE_MSG"), mergeMsg);
-        }
-    }
-
     private static void publishHead(Lock head, Lock ref, String tip) throws IOException {
         if (ref != null) ref.publish(tip + "\n");
         else head.publish(tip + "\n");
@@ -160,28 +117,8 @@ final class Merges {
 
     private static void checkoutAndPublish(Layout layout, ObjectsDb db, Trees trees, WorkingTree work,
                                            String oldTip, String newTip, WorkingTree.Publish publish) throws IOException {
-        checkoutAndPublish(layout, db, trees, work, oldTip, snapshot(db, trees, newTip), publish);
-    }
-
-    private static void checkoutAndPublish(Layout layout, ObjectsDb db, Trees trees, WorkingTree work,
-                                           String oldTip, Map<String, Entry> to, WorkingTree.Publish publish) throws IOException {
-        var from = snapshot(db, trees, oldTip);
-        try (var index = new Lock(layout.index())) {
-            var staged = Index.readStage0(layout.index());
-            if (!Index.matches(staged, from)) throw new IOException("Index contains staged changes");
-            work.checkout(from, to, staged, written -> {
-                byte[] backup = Files.exists(layout.index()) ? Files.readAllBytes(layout.index()) : null;
-                index.publish(Index.encode(layout, db, to, written)); // after checkout, so stat data matches the new files
-                try { publish.run(); }
-                catch (IOException failure) {
-                    try (var restore = new Lock(layout.index())) {
-                        if (backup == null) Files.delete(layout.index());
-                        else restore.publish(backup);
-                    }
-                    throw failure;
-                }
-            });
-        }
+        work.checkoutIndex(layout, snapshot(db, trees, oldTip),
+                new ThreeWay.Outcome(snapshot(db, trees, newTip), Map.of()), false, publish);
     }
 
     private static Map<String, Entry> snapshot(ObjectsDb db, Trees trees, String tip) throws IOException {

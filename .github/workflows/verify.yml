@@ -1,0 +1,47 @@
+name: Verify
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Java 25 with Git ${{ matrix.git }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ubuntu: '24.04'
+            git: '2.43'
+          - ubuntu: '26.04'
+            git: '2.53'
+    container: ubuntu:${{ matrix.ubuntu }}
+    env:
+      LANG: C.UTF-8
+    steps:
+      - name: Install distribution Git and Maven
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git maven
+          git --version
+          test "$(git version | cut -d' ' -f3 | cut -d. -f1,2)" = "${{ matrix.git }}"
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # LogTest compares the full history with native Git.
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Verify as an unprivileged user
+        # IgnoreTest checks unreadable files, which root can still read.
+        run: |
+          runuser -u ubuntu -- cp -R . /tmp/regit
+          cd /tmp/regit
+          runuser -u ubuntu -- mvn -B -ntp verify

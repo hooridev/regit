@@ -53,7 +53,8 @@ final class Rebaser {
                 var work = new WorkingTree(layout.root(), db);
                 try (var head = new Lock(layout.head());
                      var ref = attached.isPresent() ? new Lock(layout.ref(attached.get())) : null) {
-                    checkoutClean(layout, db, trees, work, origHead, ontoId, () -> {
+                    work.checkoutIndex(layout, snapshot(db, trees, origHead),
+                            new ThreeWay.Outcome(snapshot(db, trees, ontoId), Map.of()), false, () -> {
                         if (ref != null) ref.publish(ontoId + "\n");
                         else head.publish(ontoId + "\n");
                     });
@@ -69,7 +70,7 @@ final class Rebaser {
         ensureCleanWorktree(layout, work, origSnapshot);
 
         return executePlan(layout, db, trees, contentMerge, headName, origHead, ontoId, ontoId,
-                steps, List.of(), 0, steps.size(), who, options.isAllowConflicts(), false);
+                steps, List.of(), 0, steps.size(), who, options.isAllowConflicts(), origSnapshot, false);
     }
 
     static RebaseResult continueRebase(Layout layout, ObjectsDb db, Trees trees, ContentMerge contentMerge,
@@ -114,12 +115,9 @@ final class Rebaser {
             nextTip = new Revision(newTree, List.of(currentTip), authorHeader, message).write(db, who);
         }
 
-        // Advance detached HEAD to nextTip before continuing remaining todo steps
-        try (var head = new Lock(layout.head())) {
-            head.publish(nextTip + "\n");
-        }
+        // Publish HEAD only once the next pause or final checkout succeeds, so a failed preflight is retryable.
         return executePlan(layout, db, trees, contentMerge, headName, origHead, ontoId, nextTip,
-                remaining, doneLines, msgnum, total, who, true, true);
+                remaining, doneLines, msgnum, total, who, true, stagedFiles, true);
     }
 
     static void abortRebase(Layout layout, ObjectsDb db, Trees trees) throws IOException {
@@ -130,21 +128,13 @@ final class Rebaser {
         String origHead = GitFiles.id(GitFiles.line(stateDir.resolve("orig-head")));
         var work = new WorkingTree(layout.root(), db);
 
-        try (var head = new Lock(layout.head()); var index = new Lock(layout.index())) {
-            Map<String, Entry> origFiles = snapshot(db, trees, origHead);
-            var tracked = new HashSet<String>(origFiles.keySet());
-            for (Index.EntryRecord rec : Index.readAll(layout.index())) tracked.add(rec.path());
-            var written = work.forceReset(tracked, origFiles);
-            index.publish(Index.encode(layout, db, origFiles, written));
-            if (headName.startsWith("refs/heads/")) {
-                String branch = headName.substring(11);
-                try (var ref = new Lock(layout.ref(branch))) {
-                    ref.publish(origHead + "\n");
-                }
-                head.publish("ref: " + headName + "\n");
-            } else {
-                head.publish(origHead + "\n");
-            }
+        String branch = headName.startsWith("refs/heads/") ? headName.substring(11) : null;
+        try (var head = new Lock(layout.head());
+             var ref = branch == null ? null : new Lock(layout.ref(branch))) {
+            work.abort(layout, snapshot(db, trees, origHead), () -> {
+                if (ref != null) ref.publish(origHead + "\n");
+                head.publish(ref != null ? "ref: " + headName + "\n" : origHead + "\n");
+            });
         }
         deleteRecursive(stateDir);
     }
@@ -152,7 +142,8 @@ final class Rebaser {
     private static RebaseResult executePlan(Layout layout, ObjectsDb db, Trees trees, ContentMerge contentMerge,
                                             String headName, String origHead, String ontoId, String startingTip,
                                             List<RebaseStep> steps, List<String> priorDone, int doneCount, int totalSteps,
-                                            Identity who, boolean allowConflicts, boolean inProgress) throws IOException {
+                                            Identity who, boolean allowConflicts, Map<String, Entry> startFiles,
+                                            boolean inProgress) throws IOException {
         var history = new History(db);
         String currentTip = startingTip;
         Map<String, Entry> currentTree = snapshot(db, trees, currentTip);
@@ -181,7 +172,7 @@ final class Rebaser {
             if (outcome.hasConflicts()) {
                 done.add(formatTodoLine(step));
                 List<RebaseStep> rest = steps.subList(i + 1, steps.size());
-                writeRebasePauseState(layout, db, trees, headName, origHead, ontoId, currentTip, currentTree,
+                writeRebasePauseState(layout, db, headName, origHead, ontoId, currentTip, startFiles,
                         step, rev, outcome, done, rest, stepNum, totalSteps);
                 return RebaseResult.of(RebaseResult.Status.CONFLICTED,
                         Optional.of(history.read(currentTip).toCommit(currentTip)),
@@ -222,71 +213,50 @@ final class Rebaser {
         var work = new WorkingTree(layout.root(), db);
         try (var head = new Lock(layout.head());
              var ref = headName.startsWith("refs/heads/") ? new Lock(layout.ref(headName.substring(11))) : null) {
-            if (inProgress) {
-                try (var index = new Lock(layout.index())) {
-                    var tracked = new HashSet<String>(currentTree.keySet());
-                    for (Index.EntryRecord rec : Index.readAll(layout.index())) tracked.add(rec.path());
-                    var written = work.forceReset(tracked, currentTree);
-                    index.publish(Index.encode(layout, db, currentTree, written, !replayed));
-                    if (ref != null) {
-                        ref.publish(finalTip + "\n");
-                        head.publish("ref: " + headName + "\n");
-                    } else {
-                        head.publish(finalTip + "\n");
-                    }
+            work.checkoutIndex(layout, startFiles, new ThreeWay.Outcome(currentTree, Map.of()),
+                    inProgress && !replayed, () -> {
+                if (ref != null) {
+                    ref.publish(finalTip + "\n");
+                    if (inProgress) head.publish("ref: " + headName + "\n");
+                } else {
+                    head.publish(finalTip + "\n");
                 }
-                deleteRecursive(layout.admin().resolve(STATE_DIR));
-            } else {
-                checkoutClean(layout, db, trees, work, origHead, finalTip, () -> {
-                    if (ref != null) ref.publish(finalTip + "\n");
-                    else head.publish(finalTip + "\n");
-                });
-            }
+            });
+            if (inProgress) deleteRecursive(layout.admin().resolve(STATE_DIR));
         }
         return RebaseResult.of(RebaseResult.Status.COMPLETED,
                 Optional.of(history.read(finalTip).toCommit(finalTip)), Optional.empty(), Set.of());
     }
 
-    private static void writeRebasePauseState(Layout layout, ObjectsDb db, Trees trees,
+    private static void writeRebasePauseState(Layout layout, ObjectsDb db,
                                               String headName, String origHead, String ontoId,
-                                              String currentTip, Map<String, Entry> currentTree,
+                                              String currentTip, Map<String, Entry> startFiles,
                                               RebaseStep stoppedStep, Revision stoppedRev, ThreeWay.Outcome outcome,
                                               List<String> doneLines, List<RebaseStep> remaining,
                                               int msgnum, int total) throws IOException {
         var work = new WorkingTree(layout.root(), db);
-        try (var head = new Lock(layout.head()); var index = new Lock(layout.index())) {
-            var tracked = new HashSet<String>(currentTree.keySet());
-            for (Index.EntryRecord rec : Index.readAll(layout.index())) tracked.add(rec.path());
-            tracked.removeAll(outcome.conflicts().keySet());
-            var written = work.forceReset(tracked, outcome.resolved());
-            for (var e : outcome.conflicts().entrySet()) {
-                ThreeWay.Conflict c = e.getValue();
-                int mode = c.ours() != null ? c.ours().mode()
-                        : (c.theirs() != null ? c.theirs().mode() : Entry.FILE);
-                work.writeRaw(e.getKey(), c.worktreeContent(), mode);
-            }
-            index.publish(Index.encodeWithTrees(layout, db,
-                    Index.combineWithConflicts(outcome.resolved(), outcome.conflicts(), written), false).bytes());
-            head.publish(currentTip + "\n");
-
-            Path stateDir = layout.admin().resolve(STATE_DIR);
-            Files.createDirectories(stateDir);
-            Files.writeString(stateDir.resolve("head-name"), headName + "\n");
-            Files.writeString(stateDir.resolve("orig-head"), origHead + "\n");
-            Files.writeString(stateDir.resolve("onto"), ontoId + "\n");
-            Files.writeString(stateDir.resolve("stopped-sha"), stoppedStep.commit().id() + "\n");
-            Files.writeString(stateDir.resolve("message"),
-                    stoppedStep.message() != null ? stoppedStep.message() : stoppedRev.message());
-            Files.writeString(stateDir.resolve("author-script"), formatAuthorScript(Identity.parse(stoppedRev.author())));
-            Files.writeString(stateDir.resolve("msgnum"), msgnum + "\n");
-            Files.writeString(stateDir.resolve("end"), total + "\n");
-            Files.writeString(stateDir.resolve("interactive"), "");
-            Files.writeString(stateDir.resolve("regit-action"), stoppedStep.action().name() + "\n");
-            Files.writeString(stateDir.resolve("done"),
-                    doneLines.isEmpty() ? "" : String.join("\n", doneLines) + "\n");
-            var todoText = new StringBuilder();
-            for (RebaseStep s : remaining) todoText.append(formatTodoLine(s)).append('\n');
-            Files.writeString(stateDir.resolve("git-rebase-todo"), todoText.toString());
+        try (var head = new Lock(layout.head())) {
+            work.checkoutIndex(layout, startFiles, outcome, false, () -> {
+                Path stateDir = layout.admin().resolve(STATE_DIR);
+                Files.createDirectories(stateDir);
+                Files.writeString(stateDir.resolve("head-name"), headName + "\n");
+                Files.writeString(stateDir.resolve("orig-head"), origHead + "\n");
+                Files.writeString(stateDir.resolve("onto"), ontoId + "\n");
+                Files.writeString(stateDir.resolve("stopped-sha"), stoppedStep.commit().id() + "\n");
+                Files.writeString(stateDir.resolve("message"),
+                        stoppedStep.message() != null ? stoppedStep.message() : stoppedRev.message());
+                Files.writeString(stateDir.resolve("author-script"), formatAuthorScript(Identity.parse(stoppedRev.author())));
+                Files.writeString(stateDir.resolve("msgnum"), msgnum + "\n");
+                Files.writeString(stateDir.resolve("end"), total + "\n");
+                Files.writeString(stateDir.resolve("interactive"), "");
+                Files.writeString(stateDir.resolve("regit-action"), stoppedStep.action().name() + "\n");
+                Files.writeString(stateDir.resolve("done"),
+                        doneLines.isEmpty() ? "" : String.join("\n", doneLines) + "\n");
+                var todoText = new StringBuilder();
+                for (RebaseStep s : remaining) todoText.append(formatTodoLine(s)).append('\n');
+                Files.writeString(stateDir.resolve("git-rebase-todo"), todoText.toString());
+                head.publish(currentTip + "\n");
+            });
         }
     }
 
@@ -442,28 +412,6 @@ final class Rebaser {
         if (!Index.matches(records, headFiles)) throw new IOException("Index contains staged changes");
         for (var e : headFiles.entrySet()) {
             work.requireClean(e.getKey(), e.getValue(), records.get(e.getKey()));
-        }
-    }
-
-    private static void checkoutClean(Layout layout, ObjectsDb db, Trees trees, WorkingTree work,
-                                      String oldTip, String newTip, WorkingTree.Publish publish) throws IOException {
-        var from = snapshot(db, trees, oldTip);
-        try (var index = new Lock(layout.index())) {
-            var staged = Index.readStage0(layout.index());
-            if (!Index.matches(staged, from)) throw new IOException("Index contains staged changes");
-            var to = snapshot(db, trees, newTip);
-            work.checkout(from, to, staged, written -> {
-                byte[] backup = Files.exists(layout.index()) ? Files.readAllBytes(layout.index()) : null;
-                index.publish(Index.encode(layout, db, to, written)); // after checkout, so stat data matches the new files
-                try { publish.run(); }
-                catch (IOException failure) {
-                    try (var restore = new Lock(layout.index())) {
-                        if (backup == null) Files.delete(layout.index());
-                        else restore.publish(backup);
-                    }
-                    throw failure;
-                }
-            });
         }
     }
 
