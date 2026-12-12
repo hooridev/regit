@@ -414,6 +414,8 @@ final class Index {
         for (EntryRecord rec : records) {
             if (rec.stage() != 0 || rec.intentToAdd()) { result.add(rec); continue; }
             EntryRecord prev = previous.get(rec.path());
+            // Only a non-racy, unsmudged stat can be carried unchanged into a newer index.
+            if (rec.stat() != null && rec.equals(prev)) { result.add(rec); continue; }
             Stat now;
             try {
                 now = Stat.of(work.resolve(rec.path()));

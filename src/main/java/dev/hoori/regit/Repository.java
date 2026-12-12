@@ -674,7 +674,7 @@ public final class Repository {
                 var stage0 = new TreeMap<>(Index.readStage0(layout.index()));
                 HashMap<String, String> cache;
                 if (options.isAll()) {
-                    new Staging(layout, db).stageUpdatedUnlocked(work, stage0, List.of());
+                    new Staging(layout, db).stageUpdatedUnlocked(work, stage0, Set.of());
                     var written = Index.encodeWithTrees(layout, db, new ArrayList<>(stage0.values()));
                     index.publish(written.bytes());
                     // Take the cache-tree just written; once published, the index may already be another process's.

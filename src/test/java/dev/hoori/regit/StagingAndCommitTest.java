@@ -37,6 +37,80 @@ class StagingAndCommitTest {
         assertEquals("sub/ordinary\ntracked", git(tmp, "ls-files"));
     }
 
+    @Test void scopedStagingNeverReadsUnrelatedIgnoreRules() throws Exception {
+        var repo = Repository.init(tmp).withAuthor(WHO);
+        writeFile(tmp, "src/sub/old", "delete");
+        writeFile(tmp, "docs/page", "before");
+        writeFile(tmp, "src-extra/tracked", "original");
+        repo.stageAll();
+        repo.commit("seed\n");
+        Files.delete(tmp.resolve("src/sub/old"));
+        writeFile(tmp, "src/new", "new");
+        writeFile(tmp, "docs/page", "updated");
+        writeFile(tmp, "src-extra/tracked", "keep unstaged");
+        writeFile(tmp, "src-extra/sub/untracked", "outside the selection");
+        // Reading this sibling's ignore scope would fail even on systems that bypass file permissions.
+        Files.write(tmp.resolve("src-extra/.gitignore"), new byte[] { (byte) 0xff });
+        Path src = Path.of("src"), docs = tmp.resolve("docs");
+        repo.stage(src.resolve("sub"), docs, src, src);
+        assertEquals("M\tdocs/page\nA\tsrc/new\nD\tsrc/sub/old", git(tmp, "diff", "--cached", "--name-status"));
+        assertEquals("original", git(tmp, "show", ":src-extra/tracked"));
+        String tree = git(tmp, "write-tree");
+        repo.unstageAll();
+        repo.stageAll(src, docs.resolve("page"), src.resolve("sub"));
+        assertEquals(tree, git(tmp, "write-tree"));
+        assertThrows(IOException.class, repo::stageAll);
+    }
+
+    @Test void directWalkHonorsAncestorRulesDeletedDirectoriesAndNestedBoundaries() throws Exception {
+        var repo = Repository.init(tmp).withAuthor(WHO);
+        writeFile(tmp, "parent/sub/tracked.tmp", "base");
+        writeFile(tmp, "gone/old", "gone");
+        repo.stageAll();
+        repo.commit("seed\n");
+        writeFile(tmp, "parent/.gitignore", "*.tmp\nexcluded/\n");
+        writeFile(tmp, "parent/sub/tracked.tmp", "edit");
+        writeFile(tmp, "parent/sub/new.tmp", "ignored");
+        writeFile(tmp, "parent/sub/keep", "keep");
+        writeFile(tmp, "parent/excluded/sub/hidden", "hidden");
+        Repository.init(tmp.resolve("parent/nested"));
+        writeFile(tmp, "parent/nested/inside", "nested");
+        Files.delete(tmp.resolve("gone/old"));
+        Files.delete(tmp.resolve("gone"));
+        repo.stageAll(Path.of("parent/sub"), Path.of("parent/excluded/sub"), Path.of("parent/nested"), Path.of("gone"));
+        assertEquals("D\tgone/old\nA\tparent/sub/keep\nM\tparent/sub/tracked.tmp",
+                git(tmp, "diff", "--cached", "--name-status"));
+        assertThrows(IOException.class, () -> repo.stage(Path.of("parent/sub"), Path.of("parent/sub/new.tmp")));
+        assertThrows(IOException.class, () -> repo.stage(Path.of("parent/nested/inside")));
+        repo.stage(Path.of("."), Path.of("parent/sub"));
+        assertEquals("parent/.gitignore\nparent/sub/keep\nparent/sub/tracked.tmp", git(tmp, "ls-files"));
+    }
+
+    @Test void scopedStagingKeepsUnrelatedEditsVisibleAndRejectsSymlinkParents(@TempDir Path outside) throws Exception {
+        var repo = Repository.init(tmp).withAuthor(WHO);
+        writeFile(tmp, "src/selected", "base");
+        writeFile(tmp, "sibling/other", "base");
+        repo.stageAll();
+        repo.commit("seed\n");
+        Path index = repo.gitDir().resolve("index");
+        // Make the initial stat unambiguously older than the index, without sleeping.
+        Files.setLastModifiedTime(index, java.nio.file.attribute.FileTime.from(java.time.Instant.now().plusSeconds(5)));
+        var before = Index.readStage0(index).get("sibling/other").stat();
+        assertNotNull(before);
+        writeFile(tmp, "src/selected", "edit");
+        writeFile(tmp, "sibling/other", "unstaged");
+        repo.stageUpdated(Path.of("src"), Path.of("src/selected"));
+        assertEquals("sibling/other", git(tmp, "diff", "--name-only"));
+        assertEquals("src/selected", git(tmp, "diff", "--cached", "--name-only"));
+        assertEquals(Set.of("sibling/other"), repo.status().unstaged().keySet());
+
+        writeFile(outside, "sub/file", "outside");
+        Files.createSymbolicLink(tmp.resolve("link"), outside);
+        byte[] staged = Files.readAllBytes(index);
+        assertThrows(IOException.class, () -> repo.stageAll(Path.of("link/sub")));
+        assertArrayEquals(staged, Files.readAllBytes(index));
+    }
+
     @Test void stageAllUpdatedPathsAndIgnoredFilesMatchGit() throws Exception {
         Path root = tmp.resolve("stage-modes");
         Repository repo = Repository.init(root, "main");
