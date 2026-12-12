@@ -81,12 +81,30 @@ final class WorkingTree {
         }
     }
 
+    /** Back up just the tracked files we may overwrite. Checkout handles preflight and rollback. */
+    void restore(Set<String> tracked, Map<String, Entry> target) throws IOException {
+        try (var backup = new ConflictFiles()) {
+            var from = new HashMap<String, Entry>();
+            var paths = new HashSet<>(tracked);
+            paths.addAll(target.keySet());
+            for (String path : paths) {
+                if (insideNestedRepository(resolve(path).getParent())) throw new IOException("Nested repository: " + path);
+                if (tracked.contains(path)) {
+                    Entry entry = backup.temporary().inspect(path, true);
+                    if (entry != null) from.put(path, entry);
+                }
+            }
+            backup.work.checkout(from, target, Map.of(), written -> {});
+        }
+    }
+
     /** A conflict has one file on disk but up to three entries in the index. Check out both in one delta. */
     void checkoutIndex(Layout layout, Map<String, Entry> from, ThreeWay.Outcome outcome,
                        boolean keepResolveUndo, Publish publish) throws IOException {
         try (var index = new Lock(layout.index()); var conflicts = new ConflictFiles()) {
             var staged = Index.readStage0(layout.index());
-            if (!Index.matches(staged, from)) throw new IOException("Index contains staged changes");
+            if (!Index.matches(staged, from) || staged.values().stream().anyMatch(Index.EntryRecord::intentToAdd))
+                throw new IOException("Index contains staged changes");
             var files = outcome.hasConflicts() ? new HashMap<>(outcome.resolved()) : outcome.resolved();
             for (var item : outcome.conflicts().entrySet()) {
                 var conflict = item.getValue();

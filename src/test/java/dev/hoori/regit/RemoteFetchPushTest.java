@@ -224,6 +224,15 @@ class RemoteFetchPushTest {
             Commit f1 = repoA.commit("f1\n", WHO, WHO);
             repoA.push(originA, feature, "feature", PushOptions.defaults().httpClient(httpClient));
 
+            // Clone the native server including an annotated tag and its peeled advertisement.
+            git(bare, "tag", "-a", "v1", "-m", "release", c1.id());
+            Path cloned = tmp.resolve("clone");
+            var copy = Repository.cloneFrom(url, cloned, FetchOptions.defaults().httpClient(httpClient));
+            assertEquals(c1.id(), copy.resolve("HEAD"));
+            assertEquals(f1.id(), copy.resolve("origin/feature"));
+            assertEquals(git(bare, "rev-parse", "v1"), git(cloned, "rev-parse", "v1"));
+            assertEquals("", git(cloned, "fsck", "--strict"));
+
             // Second repo fetches via smart HTTP
             Path workB = tmp.resolve("http-b");
             Repository repoB = Repository.init(workB, "main");

@@ -31,13 +31,15 @@ jobs:
 
       - name: Ensure version is a SNAPSHOT
         run: |
-          version=$(mvn -B -q help:evaluate -Dexpression=project.version -DforceStdout)
-          echo "Version: $version"
-          [[ "$version" == *-SNAPSHOT ]] || { echo "::error::Not a SNAPSHOT version: $version"; exit 1; }
+          for pom in pom.xml regit-ssh/pom.xml; do
+            version=$(mvn -B -q -f "$pom" help:evaluate -Dexpression=project.version -DforceStdout)
+            echo "$pom version: $version"
+            [[ "$version" == *-SNAPSHOT ]] || { echo "::error::Not a SNAPSHOT version: $version"; exit 1; }
+          done
 
       # No -Prelease: Central does not require signatures for SNAPSHOTs, so GPG stays off.
       - name: Deploy to Maven Central snapshots
-        run: mvn -B deploy
+        run: mvn -B -f pom-all.xml -pl :regit,:regit-ssh deploy
         env:
           CENTRAL_USERNAME: ${{ secrets.CENTRAL_USERNAME }}
           CENTRAL_TOKEN: ${{ secrets.CENTRAL_TOKEN }}

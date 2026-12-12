@@ -28,7 +28,8 @@ jobs:
           DEBIAN_FRONTEND: noninteractive
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates git maven
+          apt-get install -y --no-install-recommends ca-certificates git maven openssh-client openssh-server
+          mkdir -p /run/sshd
           git --version
           test "$(git version | cut -d' ' -f3 | cut -d. -f1,2)" = "${{ matrix.git }}"
       - uses: actions/checkout@v5
@@ -44,4 +45,4 @@ jobs:
         run: |
           runuser -u ubuntu -- cp -R . /tmp/regit
           cd /tmp/regit
-          runuser -u ubuntu -- mvn -B -ntp verify
+          runuser -u ubuntu -- mvn -B -ntp -f pom-all.xml verify

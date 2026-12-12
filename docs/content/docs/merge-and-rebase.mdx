@@ -68,6 +68,21 @@ if (repo.isMergeInProgress()) {
 }
 ```
 
+## Cherry-pick and revert
+
+Apply a single change or record its inverse. Each successful call creates a commit with the current HEAD as its parent.
+
+```java title="ReplayCommit.java"
+var authored = repo.withAuthor("Alix", "alix@example.org");
+Commit change = repo.getCommit("topic");
+Commit picked = authored.cherryPick(change);
+Commit undo = authored.revert(picked);
+```
+
+Cherry-pick preserves the original author and message. Revert uses the supplied identity as author and committer. To undo a merge relative to its first parent, use `repo.revert(mergeCommit, 1, identity)`. Cherry-pick accepts the same one-based parent selection.
+
+Start with a clean index. Unrelated working edits are preserved. An empty change or a working file that would be overwritten raises `IOException`. A three-way conflict raises `MergeConflict` and leaves HEAD, index and working files unchanged. These single-commit operations have no paused state.
+
 ## Rebase (`git rebase`)
 
 ### Rebasing onto a Branch or `RemoteBranch` (`origin/main`)

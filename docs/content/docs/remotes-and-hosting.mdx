@@ -1,11 +1,11 @@
 ---
-title: Remotes, Fetch, Push & HTTP Hosting
+title: Remotes, SSH, Fetch, Push & HTTP Hosting
 description: Named remotes, fetch --prune, push -u / -f / --force-with-lease / --delete, Smart HTTP, and bare repo hosting.
 ---
 
 ## Configuring Remotes
 
-`Remote` handles read and write standard `[remote "<name>"]` sections in `.git/config`, supporting both local filesystem paths and HTTP(S) URLs.
+`Remote` handles read and write standard `[remote "<name>"]` sections in `.git/config`, supporting filesystem paths, HTTP(S), `ssh://` URLs and SCP-style addresses.
 
 ```java title="ConfigureRemotes.java"
 // Register a Smart HTTP endpoint or a local bare repository
@@ -89,6 +89,40 @@ MergeResult explicit = repo.pull("origin", Identity.now("Alix", "alix@example.or
 ```
 
 Pull requires the target branch to be present in the current fetch. If the remote has deleted it, pull raises `IOException` and leaves the current branch and working files unchanged. Without pruning, the old tracking ref can still be inspected locally. After pruning, `repo.branchTracking()` still reports the configured upstream with `gone() == true` and `formatShort()` returning `[gone]`. An unconfigured upstream returns `Optional.empty()`.
+
+## Per-operation HTTP credentials
+
+```java title="AuthenticatedRemote.java"
+HttpCredentials auth = HttpCredentials.bearer(System.getenv("GIT_TOKEN"));
+FetchOptions fetch = FetchOptions.defaults().credentials(auth);
+PushOptions push = PushOptions.defaults().credentials(auth);
+Repository copy = Repository.cloneFrom("https://git.example.org/team/app.git", Path.of("app"), fetch)
+    .withAuthor("Alix", "alix@example.org");
+Remote origin = copy.remote("origin");
+copy.pull(origin, fetch);
+copy.push(origin, push);
+```
+
+`HttpCredentials.basic(user, password)` supplies Basic authentication. A custom provider receives each request URI and returns the complete Authorization header. Scope each provider to a trusted endpoint. Authentication applies to discovery and data transfer, and credentials are never saved in the remote URL. Use HTTPS with redirects disabled. Plain HTTP credentials are limited to loopback tests.
+
+## SSH transport
+
+The core accepts an application-supplied `SshTransport`. For OpenSSH, add `dev.hoori.regit:regit-ssh` at the same version as the core and import `dev.hoori.regit.ssh.OpenSsh`.
+
+```java title="SshRemote.java"
+var ssh = OpenSsh.defaults();
+var fetch = FetchOptions.defaults().ssh(ssh);
+var push = PushOptions.defaults().ssh(ssh);
+Repository copy = Repository.cloneFrom("git@host:team/app.git", Path.of("app"), fetch);
+Remote origin = copy.remote("origin");
+copy.fetch(origin, fetch.prune());
+copy.push(origin, push.setUpstream());
+copy.deleteRemoteBranch(origin, "old-topic", push.forceWithLease());
+```
+
+The OpenSSH adapter runs `ssh` in batch mode and requires a trusted host key. It uses the configured identities and agent. Supply `OpenSsh.withConfig(path)` to select a dedicated client configuration. An SCP-style path can be relative to the remote home. An SSH URI such as `ssh://git@host:2222/srv/app.git` uses an absolute path and an optional port.
+
+Catch `RemoteException` and inspect `reason()` to distinguish authentication, connection (including host verification), non-fast-forward, stale lease, remote rejection and protocol errors. Other I/O failures still use `IOException`.
 
 ## Smart HTTP with Custom `HttpClient` (Auth & TLS)
 

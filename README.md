@@ -2,7 +2,7 @@
 
 # regit
 
-Regit is a Java 25 library for staging files, committing, managing branches and linked worktrees, pushing, pulling, merging and rebasing in SHA-1 Git repositories. It has no runtime dependencies. Applications call its Java API directly.
+Regit is a Java 25 library for cloning SHA-1 Git repositories, working with the index, creating and replaying commits, managing branches and linked worktrees, and synchronizing with remotes. The core has no runtime dependencies. Applications call its Java API directly.
 
 Documentation: [regit.hoori.dev](https://regit.hoori.dev)
 
@@ -21,6 +21,8 @@ Snapshots are published to `https://central.sonatype.com/repository/maven-snapsh
 ## Build and verify
 
 Run `mvn clean verify` with JDK 25 and Maven. The integration tests require a Git executable with `http-backend` and a loopback interface. They create temporary repositories, compare object IDs with native Git, exercise both sides of the working-tree/index boundary and exchange data with a native smart HTTP server.
+
+Run `mvn -f pom-all.xml clean verify` to build both the core and the optional `dev.hoori.regit:regit-ssh` adapter. The SSH integration test uses `ssh`, `ssh-keygen` and a temporary loopback server with its own keys. It skips when `/usr/sbin/sshd` is unavailable.
 
 ## One branch per agent
 
@@ -61,6 +63,10 @@ A single `repo.status()` reports changes ready to commit in `staged()`, local ed
 
 Status and staging honor worktree-local `.gitignore` files from the root down to the file’s directory, the shared repository’s `info/exclude`, and the global excludes file (`core.excludesFile`, defaulting to `$XDG_CONFIG_HOME/git/ignore` or `~/.config/git/ignore`). A deeper rule can override a parent rule while the parent directory remains visible. Already indexed files remain eligible for staging, including deletions. If any new path passed to `stage(...)` is ignored, the call raises `IOException` before writing any blobs or updating the index. Rules are reread on each operation.
 
+Use `repo.unstage("src/Main.java")` or `repo.unstageAll()` to reset index entries to HEAD while keeping edits on disk. `repo.restore("src/Main.java")` discards working edits using the index. `repo.restoreFrom(commit, Path.of("src/Main.java"))` uses a specific commit and leaves the index intact. These operations accept literal files and directories.
+
+With a default author, `Commit applied = repo.cherryPick(topicCommit)` applies a single commit and preserves its author and message. `repo.revert(applied)` records the inverse change. Specify the one-based mainline parent for a merge commit, for example `repo.revert(mergeCommit, 1, author)`. Conflicts raise `MergeConflict` without pausing or moving HEAD.
+
 ## Synchronization and history
 
 ```java
@@ -68,9 +74,15 @@ var bare = Path.of("central.git");
 Repository.initBare(bare, "main");
 main.push(bare, "main");
 
-var second = Repository.init(Path.of("second"), "main");
-second.pull(bare, "main", author, "Merge remote main\n");
+var second = Repository.cloneFrom(bare, Path.of("second")).withAuthor(author);
+second.pull(second.remote("origin"));
 ```
+
+A clone requires a new or empty destination. It copies advertised branches and tags, configures `origin` and checks out the default branch with upstream tracking. Use `Repository.cloneFrom(url, destination, "release", fetchOptions)` to select another branch.
+
+For HTTPS, pass `HttpCredentials.bearer(token)`, `HttpCredentials.basic(user, password)` or an endpoint-aware provider to `FetchOptions.defaults().credentials(...)` and `PushOptions.defaults().credentials(...)`. Credentials stay out of Git config. Supply them per operation and use a client with redirects disabled.
+
+For SSH, pass an `SshTransport` to both options via `.ssh(transport)`. The optional adapter `dev.hoori.regit.ssh.OpenSsh.defaults()` uses the system SSH client, agent and known hosts in batch mode. It requires a trusted host key. Both `ssh://git@host/team/project.git` and `git@host:team/project.git` are supported.
 
 For a configured remote, `repo.pull(repo.remote("origin"))` uses the upstream branch or the current branch name. If the server no longer advertises that branch, pull fails even if the old tracking ref still exists. After `repo.fetch("origin", FetchOptions.defaults().prune())`, a missing configured upstream reports `tracking.gone()` and formats as `[gone]`.
 
@@ -119,12 +131,12 @@ Internally, the repository facade coordinates object storage, tree/index codecs,
 - Validated on Linux with case-sensitive paths, regular files, executable mode, UTF-8 names, repository format 0, SHA-1, index v2/v3, loose and packed refs, and pack v2/v3 with OFS and REF deltas. Pack records and reconstructed delta results have a 256 MiB input limit. Staging and committing also work on a detached HEAD.
 - Staging takes literal file bytes. Attributes, clean/smudge filters, autocrlf, symlinks, submodules, sparse checkouts, partial/shallow clones and alternate object databases are outside the supported workflow. Use ordinary full repositories with trusted local metadata. Regit reads selected Git configuration and preserves internal tabs in config values as Git 2.53 does. Native hook scripts do not run.
 - Merge uses a single merge base and path-based three-way comparison. Merge rename detection, recursive merge-base synthesis and merge-preserving rebase are outside this release.
-- Named remotes support filesystem paths and smart HTTP(S), with remote-tracking refs, upstream configuration, pruning and explicit force or force-with-lease options. SSH transport and general reflog maintenance are outside this version. Local ref updates and index writes use Git-style lock files and atomic file replacement. Concurrent operations that need the same lock can fail and be retried.
+- Named remotes support filesystem paths, smart HTTP(S) and SSH, with remote-tracking refs, upstream configuration, pruning and explicit force or force-with-lease options. General reflog maintenance is outside this version. Local ref updates and index writes use Git-style lock files and atomic file replacement. Concurrent operations that need the same lock can fail and be retried.
 - Checkout checks the staged snapshot and the affected working files before replacing them. It attempts rollback on I/O failure. Publication across the index, working files and refs is a multi-file operation. Applications should reopen and inspect the repository following process termination, power loss or an ambiguous network response.
 
 ## Clean-room basis
 
-The implementation was written from public Git format and protocol documentation. Native Git serves as a black-box interoperability oracle in the tests. The production library contains no Git or JGit dependency and launches no Git processes.
+The implementation was written from public Git format and protocol documentation. Native Git serves as a black-box interoperability oracle in the tests. The core contains no Git or JGit dependency and launches no processes. The optional OpenSSH adapter launches the local SSH client and requests the Git service on the remote host.
 
 References include the [repository layout](https://git-scm.com/docs/gitrepository-layout), [loose object format](https://git-scm.com/docs/gitformat-loose), [index format](https://git-scm.com/docs/gitformat-index), [pack format](https://git-scm.com/docs/gitformat-pack), [pack protocol](https://git-scm.com/docs/gitprotocol-pack) and [HTTP protocol](https://git-scm.com/docs/gitprotocol-http).
 

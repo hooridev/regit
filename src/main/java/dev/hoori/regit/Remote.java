@@ -20,6 +20,9 @@ public final class Remote {
     public String url() { return url; }
     public boolean isHttp() { return url.startsWith("http://") || url.startsWith("https://"); }
 
+    /** Recognize ssh:// URLs and [user@]host:path, excluding local paths with a drive prefix. */
+    public boolean isSsh() { return SshRemote.matches(url); }
+
     String nameIn(Layout layout) throws IOException {
         if (!common.equals(layout.common())) throw new IOException("Remote belongs to another repository: " + name);
         return name;
