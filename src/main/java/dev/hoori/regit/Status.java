@@ -5,26 +5,35 @@ import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.*;
 
-/** Read-only status for one worktree, with repository-relative paths in Git byte order. */
+/**
+ * Read-only status for one worktree, with repository-relative paths in Git byte order.
+ * Unmerged paths appear only in {@link #conflicts()}. Untracked embedded repositories appear as directories
+ * with a trailing slash, without exposing their files.
+ */
 public record Status(SortedMap<String, Change> staged, SortedMap<String, Change> unstaged,
-                     SortedSet<String> untracked) {
+                     SortedSet<String> untracked, SortedSet<String> conflicts) {
     public enum Change { ADDED, MODIFIED, DELETED, TYPE_CHANGED }
+
+    public Status(SortedMap<String, Change> staged, SortedMap<String, Change> unstaged, SortedSet<String> untracked) {
+        this(staged, unstaged, untracked, Collections.emptySortedSet());
+    }
 
     public Status {
         staged = Collections.unmodifiableSortedMap(new TreeMap<>(staged));
         unstaged = Collections.unmodifiableSortedMap(new TreeMap<>(unstaged));
         untracked = Collections.unmodifiableSortedSet(new TreeSet<>(untracked));
+        conflicts = Collections.unmodifiableSortedSet(new TreeSet<>(conflicts));
     }
 
-    /** True when there are no staged, unstaged, or untracked paths. */
+    /** True when there are no staged, unstaged, untracked or conflicted paths. */
     public boolean isClean() {
-        return staged.isEmpty() && unstaged.isEmpty() && untracked.isEmpty();
+        return staged.isEmpty() && unstaged.isEmpty() && untracked.isEmpty() && conflicts.isEmpty();
     }
 
     static Status scan(Layout layout, WorkingTree work, Map<String, Entry> head, List<Index.EntryRecord> rawIndex)
             throws IOException {
         var index = new TreeMap<String, Index.EntryRecord>(Entry.BYTE_ORDER);
-        var conflicted = new HashSet<String>();
+        var conflicted = new TreeSet<String>(Entry.BYTE_ORDER);
         for (Index.EntryRecord rec : rawIndex) {
             if (rec.stage() == 0) index.put(rec.path(), rec);
             else conflicted.add(rec.path());
@@ -64,6 +73,10 @@ public record Status(SortedMap<String, Change> staged, SortedMap<String, Change>
                 if (dir.getFileName().toString().equalsIgnoreCase(".git")
                         || (!trackedDirectories.contains(dir) && ignore.excludes(dir, true)))
                     return FileVisitResult.SKIP_SUBTREE;
+                if (!trackedDirectories.contains(dir) && work.insideNestedRepository(dir)) {
+                    untracked.add(root.relativize(dir).toString().replace(dir.getFileSystem().getSeparator(), "/") + "/");
+                    return FileVisitResult.SKIP_SUBTREE;
+                }
                 return FileVisitResult.CONTINUE;
             }
 
@@ -80,7 +93,8 @@ public record Status(SortedMap<String, Change> staged, SortedMap<String, Change>
                     } else if (!rec.entry().equals(work.inspect(path, rec))) {
                         unstaged.put(path, Change.MODIFIED);
                     }
-                } else if ((attrs.isRegularFile() || attrs.isSymbolicLink()) && !ignore.excludes(file, false))
+                } else if ((attrs.isRegularFile() || attrs.isSymbolicLink())
+                        && !work.insideNestedRepository(file.getParent()) && !ignore.excludes(file, false))
                     untracked.add(path);
                 return FileVisitResult.CONTINUE;
             }
@@ -88,7 +102,7 @@ public record Status(SortedMap<String, Change> staged, SortedMap<String, Change>
         for (String path : missing) {
             if (!index.get(path).intentToAdd()) unstaged.put(path, Change.DELETED);
         }
-        return new Status(staged, unstaged, untracked);
+        return new Status(staged, unstaged, untracked, conflicted);
     }
 
     /** Scan ignored untracked files ({@code git status --ignored --porcelain -uall}). */
@@ -99,7 +113,8 @@ public record Status(SortedMap<String, Change> staged, SortedMap<String, Change>
         Files.walkFileTree(root, new SimpleFileVisitor<>() {
             @Override public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
                 if (dir.equals(root)) return FileVisitResult.CONTINUE;
-                if (dir.getFileName().toString().equalsIgnoreCase(".git")) return FileVisitResult.SKIP_SUBTREE;
+                if (dir.getFileName().toString().equalsIgnoreCase(".git")
+                        || Files.exists(dir.resolve(".git"), LinkOption.NOFOLLOW_LINKS)) return FileVisitResult.SKIP_SUBTREE;
                 return FileVisitResult.CONTINUE;
             }
 

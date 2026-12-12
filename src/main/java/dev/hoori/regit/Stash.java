@@ -42,7 +42,7 @@ final class Stash {
             Status status = Status.scan(layout, work, headFiles, rawIndex);
             // Like git, leave embedded repositories alone: their files are not ours to stash or delete.
             var untracked = new TreeSet<String>(Entry.BYTE_ORDER);
-            for (String path : status.untracked()) if (!insideNestedRepository(layout.root(), path)) untracked.add(path);
+            for (String path : status.untracked()) if (!path.endsWith("/")) untracked.add(path);
 
             boolean hasChanges = !status.staged().isEmpty()
                     || !status.unstaged().isEmpty()
@@ -453,12 +453,6 @@ final class Stash {
             if (Files.exists(dir, NOFOLLOW_LINKS) && !Files.isDirectory(dir, NOFOLLOW_LINKS) && !removed.contains(rel))
                 throw new IOException("Cannot stash: " + rel + " is in the way of " + path);
         }
-    }
-
-    private static boolean insideNestedRepository(Path root, String path) {
-        for (Path dir = root.resolve(path).getParent(); dir != null && !dir.equals(root); dir = dir.getParent())
-            if (Files.exists(dir.resolve(".git"), NOFOLLOW_LINKS)) return true;
-        return false;
     }
 
     /** {@code path} is an ancestor directory of an added path, or lies inside an added file's path. */

@@ -206,8 +206,8 @@ class TagTest {
         Path root = tmp.resolve("odd");
         Repository repo = Repository.init(root, "main");
         Commit c1 = commitFile(root, repo, "a.txt", "a\n", "c1");
-        // git allows a tag named HEAD, and a tagger without an email
-        git(root, "tag", "HEAD", c1.id());
+        // Git 2.53 rejects "git tag HEAD" but can still read this legacy ref.
+        git(root, "update-ref", "refs/tags/HEAD", c1.id());
         git(root, Map.of("GIT_COMMITTER_EMAIL", ""), "-c", "user.useConfigOnly=false", "tag", "-a", "-m", "no email", "noemail", c1.id());
         git(root, "update-ref", "refs/tags/-legacy", c1.id());
         git(root, "fsck", "--strict");

@@ -17,6 +17,118 @@ class MergeAndRebaseTest {
         Files.writeString(file, content);
     }
 
+    private Repository divergent(Path root, boolean addFile) throws IOException {
+        Repository repo = Repository.init(root).withAuthor(WHO);
+        writeFile(root, "clash", "base\n");
+        writeFile(root, "notes", "original\n");
+        repo.stageAll();
+        repo.commit("base\n");
+        repo.checkoutNewBranch("topic");
+        writeFile(root, "clash", "topic\n");
+        if (addFile) writeFile(root, "new", "incoming\n");
+        repo.stageAll();
+        repo.commit("topic\n");
+        repo.switchBranch("main");
+        writeFile(root, "clash", "main\n");
+        repo.commitAll("main\n");
+        return repo;
+    }
+
+    @Test void conflictedMergeAndAbortKeepUnrelatedLocalEdits() throws Exception {
+        Repository repo = divergent(tmp, true);
+        writeFile(tmp, "notes", "local edit\n");
+        assertTrue(repo.merge("topic", MergeOptions.defaults().allowConflicts()).isConflicted());
+        assertEquals("local edit\n", Files.readString(tmp.resolve("notes")));
+        assertEquals("incoming\n", Files.readString(tmp.resolve("new")));
+        assertEquals(" M notes", git(tmp, "status", "--porcelain", "--", "notes"));
+        writeFile(tmp, "notes", "edited again\n");
+        repo.abortMerge();
+        assertEquals("edited again\n", Files.readString(tmp.resolve("notes")));
+        assertEquals("main\n", Files.readString(tmp.resolve("clash")));
+        assertEquals(" M notes", git(tmp, "status", "--porcelain"));
+        assertEquals("", git(tmp, "fsck", "--unreachable", "--no-reflogs"));
+    }
+
+    @Test void modifyDeleteConflictDoesNotReplaceAnUntrackedFileAtTheConflictPath() throws Exception {
+        Repository repo = Repository.init(tmp).withAuthor(WHO);
+        writeFile(tmp, "file", "base\n");
+        repo.stageAll();
+        repo.commit("base\n");
+        repo.checkoutNewBranch("topic");
+        writeFile(tmp, "file", "incoming\n");
+        repo.commitAll("edit\n");
+        repo.switchBranch("main");
+        Files.delete(tmp.resolve("file"));
+        repo.commitAll("delete\n");
+        writeFile(tmp, "file", "untracked\n");
+        assertThrows(IOException.class, () -> repo.merge("topic", MergeOptions.defaults().allowConflicts()));
+        assertEquals("untracked\n", Files.readString(tmp.resolve("file")));
+        assertEquals("?? file", git(tmp, "status", "--porcelain"));
+        assertFalse(repo.isMergeInProgress());
+    }
+
+    @Test void failedConflictPublicationRollsBackFilesAndIndex() throws Exception {
+        Repository repo = divergent(tmp, true);
+        byte[] index = Files.readAllBytes(repo.gitDir().resolve("index"));
+        Files.createDirectory(repo.gitDir().resolve("ORIG_HEAD"));
+        assertThrows(IOException.class, () -> repo.merge("topic", MergeOptions.defaults().allowConflicts()));
+        assertArrayEquals(index, Files.readAllBytes(repo.gitDir().resolve("index")));
+        assertEquals("main\n", Files.readString(tmp.resolve("clash")));
+        assertFalse(Files.exists(tmp.resolve("new")));
+        assertFalse(repo.isMergeInProgress());
+        assertTrue(repo.isClean());
+    }
+
+    @Test void conflictPauseRefusesUntrackedCollisionsBeforeWritingAnything() throws Exception {
+        for (String operation : List.of("merge", "rebase")) {
+            Path root = tmp.resolve(operation);
+            Repository repo = divergent(root, true);
+            writeFile(root, "new", "local draft\n");
+            var head = repo.head();
+            byte[] index = Files.readAllBytes(repo.gitDir().resolve("index"));
+            if (operation.equals("merge"))
+                assertThrows(IOException.class, () -> repo.merge("topic", MergeOptions.defaults().allowConflicts()));
+            else
+                assertThrows(IOException.class, () -> repo.rebase("topic", RebaseOptions.defaults().allowConflicts()));
+            assertEquals(head, repo.head());
+            assertEquals("main", repo.branch());
+            assertFalse(repo.isMergeInProgress() || repo.isRebaseInProgress());
+            assertArrayEquals(index, Files.readAllBytes(repo.gitDir().resolve("index")));
+            assertEquals("main\n", Files.readString(root.resolve("clash")));
+            assertEquals("local draft\n", Files.readString(root.resolve("new")));
+        }
+    }
+
+    @Test void abortAndContinueRebaseKeepUnrelatedEditsAndProtectRestoredPaths() throws Exception {
+        Repository repo = divergent(tmp, false);
+        writeFile(tmp, "later", "second commit\n");
+        repo.stage("later");
+        repo.commit("later\n");
+        for (boolean abort : List.of(true, false)) {
+            assertTrue(repo.rebase("topic", RebaseOptions.defaults().allowConflicts()).isConflicted());
+            assertFalse(Files.exists(tmp.resolve("later")));
+            writeFile(tmp, "notes", "during pause\n");
+            writeFile(tmp, "later", "untracked\n");
+            if (!abort) {
+                repo.checkoutTheirs("clash");
+                repo.stage("clash");
+            }
+            var head = repo.head();
+            if (abort) assertThrows(IOException.class, repo::abortRebase);
+            else assertThrows(IOException.class, repo::continueRebase);
+            assertEquals(head, repo.head());
+            assertTrue(repo.isRebaseInProgress());
+            assertEquals("untracked\n", Files.readString(tmp.resolve("later")));
+            Files.delete(tmp.resolve("later"));
+            if (abort) repo.abortRebase();
+            else repo.continueRebase();
+            assertEquals("second commit\n", Files.readString(tmp.resolve("later")));
+            assertEquals(" M notes", git(tmp, "status", "--porcelain"));
+            assertEquals("during pause\n", Files.readString(tmp.resolve("notes")));
+            writeFile(tmp, "notes", "original\n");
+        }
+    }
+
     @Test void mergeNoFfFfOnlyNoCommitAndAbortMatchGit() throws Exception {
         Path root = tmp.resolve("merge-modes");
         Repository repo = Repository.init(root, "main");
@@ -110,6 +222,9 @@ class MergeAndRebaseTest {
         assertTrue(res.isConflicted());
         assertEquals(Set.of("one.txt", "two.txt"), res.conflicts());
         assertEquals(Set.of("one.txt", "two.txt"), repo.conflictedFiles());
+        assertEquals(repo.conflictedFiles(), repo.status().conflicts());
+        assertFalse(repo.status().isClean());
+        assertFalse(repo.isClean());
         assertTrue(repo.isMergeInProgress());
 
         // Native git recognizes both unmerged paths as UU!

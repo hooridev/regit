@@ -51,6 +51,10 @@ final class ObjectsDb {
     void materialize(String hash, Path destination) throws IOException {
         Path loose = file(hash);
         if (Files.notExists(loose)) {
+            if (fallback != null && packed.locate(hash) == null) {
+                fallback.materialize(hash, destination);
+                return;
+            }
             Files.write(destination, read(hash, "blob"));
             return;
         }

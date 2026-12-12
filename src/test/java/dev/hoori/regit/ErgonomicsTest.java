@@ -496,8 +496,10 @@ class ErgonomicsTest {
         writeFile(home, "dotfiles/header.cfg", "[flag]\n\theader = yes\n");
         writeFile(home, "dotfiles/beside-target.cfg", "[flag]\n\tbeside = yes\n");
         writeFile(home, "work.cfg", "[user]\n\tname = Work\n");
-        for (String key : List.of("flag.header", "flag.beside", "user.name", "value.spaced", "value.tabbed", "value.wide"))
+        for (String key : List.of("flag.header", "flag.beside", "user.name", "value.spaced", "value.wide"))
             assertEquals(gitConfigGet(repoDir, env, key), repo.config(key, env), key);
+        // Git 2.43 folds literal tabs to spaces. Follow Git 2.53 and preserve the original character.
+        assertEquals(Optional.of("x\ty"), repo.config("value.tabbed", env));
         assertEquals(Optional.of("Work"), repo.config("user.name", env));
         assertEquals(Optional.of("a  "), repo.config("value.spaced", env)); // the next line is a comment
 
@@ -620,10 +622,11 @@ class ErgonomicsTest {
         assertFalse(afterUpstream.contains("old-branch"), afterUpstream);
         assertEquals(Optional.of("origin"), gitConfigGet(repoDir, Map.of(), "branch.main.remote"));
         assertEquals(Optional.of("refs/heads/main"), gitConfigGet(repoDir, Map.of(), "branch.main.merge"));
-        assertEquals(Optional.of("line1  remote = not-a-key"), gitConfigGet(repoDir, Map.of(), "branch.main.description"));
+        assertEquals(Optional.of("line1  remote = not-a-key"),
+                gitConfigGet(repoDir, Map.of(), "branch.main.description").map(s -> s.replace('\t', ' ')));
         assertEquals(Optional.of("origin"), repo.config("branch.main.remote", Map.of()));
         assertEquals(Optional.of("refs/heads/main"), repo.config("branch.main.merge", Map.of()));
-        assertEquals(Optional.of("line1  remote = not-a-key"), repo.config("branch.main.description", Map.of()));
+        assertEquals(Optional.of("line1 \tremote = not-a-key"), repo.config("branch.main.description", Map.of()));
     }
 
     @Test void openRepositoryHonorsLocalConfigIncludesAndIncludeIf() throws Exception {

@@ -17,6 +17,26 @@ class StagingAndCommitTest {
         Files.writeString(file, content);
     }
 
+    @Test void automaticStagingStopsAtRepositoriesAndLinkedWorktrees() throws Exception {
+        Repository repo = Repository.init(tmp).withAuthor(WHO);
+        writeFile(tmp, "tracked", "main\n");
+        repo.stageAll();
+        repo.commit("initial\n");
+        git(tmp, "worktree", "add", "-b", "agent", "sub/linked");
+        Repository.init(tmp.resolve("sub/inner"));
+        writeFile(tmp, "sub/linked/draft", "linked\n");
+        writeFile(tmp, "sub/inner/draft", "inner\n");
+        writeFile(tmp, "sub/ordinary", "ours\n");
+        assertEquals(Set.of("sub/ordinary", "sub/linked/", "sub/inner/"), repo.status().untracked());
+        repo.stage(Path.of("sub"));
+        repo.stageAll();
+        assertEquals("sub/ordinary\ntracked", git(tmp, "ls-files"));
+        assertThrows(IOException.class, () -> repo.stage("sub/linked/draft"));
+        assertThrows(IOException.class, () -> repo.stage(Path.of("sub/inner/draft")));
+        assertThrows(IOException.class, () -> repo.stageIntentToAdd("sub/inner/draft"));
+        assertEquals("sub/ordinary\ntracked", git(tmp, "ls-files"));
+    }
+
     @Test void stageAllUpdatedPathsAndIgnoredFilesMatchGit() throws Exception {
         Path root = tmp.resolve("stage-modes");
         Repository repo = Repository.init(root, "main");

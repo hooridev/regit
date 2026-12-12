@@ -512,18 +512,23 @@ final class GitConfig {
 
     /**
      * Git value syntax (config.c parse_value): quotes group, backslash escapes, an escaped newline continues the line,
-     * unquoted {@code #}/{@code ;} start a comment, unquoted ASCII blanks become spaces, leading and trailing ones drop.
+     * unquoted {@code #}/{@code ;} start a comment. As in Git 2.53, keep internal tabs and trim unquoted outer blanks.
      */
     private static String decode(String raw) {
         var out = new StringBuilder(raw.length());
         boolean quoted = false;
-        int space = 0;
+        int blanks = -1;
         for (int i = 0; i < raw.length(); i++) {
             char c = raw.charAt(i);
-            if (!quoted && (c == ' ' || c == '\t' || c == '\r')) { if (!out.isEmpty()) space++; continue; }
+            if (!quoted && (c == ' ' || c == '\t' || c == '\r')) {
+                if (!out.isEmpty() && blanks < 0) blanks = i;
+                continue;
+            }
             if (!quoted && (c == '#' || c == ';')) break;
-            out.repeat(' ', space);
-            space = 0;
+            if (blanks >= 0) {
+                out.append(raw, blanks, i);
+                blanks = -1;
+            }
             if (c == '"') { quoted = !quoted; continue; }
             if (c == '\\' && i + 1 < raw.length()) {
                 char n = raw.charAt(++i);

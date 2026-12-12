@@ -85,7 +85,10 @@ final class Remotes {
         return tips;
     }
 
-    static FetchResult fetch(Layout layout, ObjectsDb db, Remote remote, FetchOptions options) throws IOException {
+    /** Pull needs the exact advertised tips, including branches whose tracking ref did not change. */
+    record Fetch(FetchResult result, Map<String, String> heads) {}
+
+    static Fetch fetch(Layout layout, ObjectsDb db, Remote remote, FetchOptions options) throws IOException {
         String remoteName = remote.nameIn(layout);
         Objects.requireNonNull(options, "options");
         Map<String, String> existing = trackingTips(layout, remoteName);
@@ -127,7 +130,7 @@ final class Remotes {
                 }
             }
         }
-        return new FetchResult(remote, updated, pruned);
+        return new Fetch(new FetchResult(remote, updated, pruned), remoteHeads);
     }
 
     static String push(Layout layout, ObjectsDb db, Remote remote, String localBranch, String destination,
@@ -221,8 +224,8 @@ final class Remotes {
         RemoteBranch rb = new RemoteBranch(layout, u.remote(), u.branch());
         String localTip = layout.tip(localBranch);
         String remoteTip = trackingTips(layout, u.remote()).get(u.branch());
-        if (localTip == null || remoteTip == null) return Optional.of(new BranchTracking(rb, 0, 0));
-        if (localTip.equals(remoteTip)) return Optional.of(new BranchTracking(rb, 0, 0));
+        if (remoteTip == null) return Optional.of(new BranchTracking(rb, 0, 0, true));
+        if (localTip == null || localTip.equals(remoteTip)) return Optional.of(new BranchTracking(rb, 0, 0));
         var history = new History(db);
         int ahead = history.walk(Log.range(remoteTip, localTip), layout).size();
         int behind = history.walk(Log.range(localTip, remoteTip), layout).size();
