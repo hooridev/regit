@@ -117,6 +117,16 @@ class BlameTest {
         compare("sections", "HEAD", repo.blame("sections"));
     }
 
+    @Test void keepsAnIntactBodyTogetherWhenAnEditedCopyIsInserted() throws Exception {
+        String body = "first\nsecond\nthird\nfourth\n";
+        var original = commit("sections", "header\n" + body + "end\n", "Amy");
+        var edited = commit("sections", "renamed\n" + body + "copy\nfirst\nsecond\nextra\nthird\nfourth\nmore\nend\n", "Bo");
+        var lines = repo.blame("sections");
+        compare("sections", "HEAD", lines);
+        assertEquals(original, lines.get(1).commit());
+        assertEquals(edited, lines.get(6).commit());
+    }
+
     @Test void emptyMissingBinaryAndForeignBranch() throws Exception {
         commit("empty", "", "Amy");
         assertEquals(List.of(), repo.blame("empty"));

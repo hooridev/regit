@@ -82,9 +82,35 @@ final class Blame {
                 int limit = i == 0 ? child.size() : child.size() - backwards.get(i - 1).endB();
                 while (endB + shift < limit && parent.get(a + shift).equals(child.get(b + shift))) shift++;
             }
-            result.add(new MyersDiff.Edit(a + shift, endA + shift, b + shift, endB + shift));
+            a += shift;
+            b += shift;
+            if (!result.isEmpty() && result.getLast().endB() == b) {
+                var previous = result.removeLast();
+                a = previous.startA();
+                b = previous.startB();
+            }
+            result.add(new MyersDiff.Edit(a, endA + shift, b, endB + shift));
+            joinUnchangedBlock(parent, child, result);
         }
         return result;
+    }
+
+    /** A replacement and two insertions can split attribution across an intact block and
+     * an edited copy. Prefer the intact block at its original offset when it matches in full. */
+    private static void joinUnchangedBlock(List<String> parent, List<String> child, List<MyersDiff.Edit> edits) {
+        int i = edits.size() - 3;
+        if (i < 0) return;
+        var first = edits.get(i);
+        var middle = edits.get(i + 1);
+        var last = edits.get(i + 2);
+        if (first.startA() == first.endA() || middle.startA() != middle.endA() || last.startA() != last.endA()) return;
+        int start = first.startB() + first.endA() - first.startA();
+        int end = start + last.startA() - first.endA();
+        if (start >= first.endB() || end > last.startB()) return;
+        if (!parent.subList(first.endA(), last.startA()).equals(child.subList(start, end))) return;
+        edits.set(i, new MyersDiff.Edit(first.startA(), first.endA(), first.startB(), start));
+        edits.set(i + 1, new MyersDiff.Edit(last.startA(), last.endA(), end, last.endB()));
+        edits.removeLast();
     }
 
     /** Each edit maps a half-open range in the parent (A) to a range in the child (B). */
