@@ -89,11 +89,8 @@ final class Remotes {
     /** Pull needs the exact advertised tips, including branches whose tracking ref did not change. */
     record Fetch(FetchResult result, Map<String, String> heads, String defaultBranch) {}
 
-    static Fetch fetch(Layout layout, ObjectsDb db, Remote remote, FetchOptions options) throws IOException {
-        return fetch(layout, db, remote, options, false);
-    }
-
-    static Fetch fetch(Layout layout, ObjectsDb db, Remote remote, FetchOptions options, boolean clone) throws IOException {
+    static Fetch fetch(Layout layout, ObjectsDb db, Remote remote, FetchOptions options, boolean clone,
+                       Identity actor) throws IOException {
         String remoteName = remote.nameIn(layout);
         Objects.requireNonNull(options, "options");
         Map<String, String> existing = trackingTips(layout, remoteName);
@@ -123,10 +120,12 @@ final class Remotes {
         for (var tag : refs.tags().entrySet()) Tags.create(layout, tag.getKey(), tag.getValue());
         var remoteHeads = refs.heads();
         var updated = new LinkedHashMap<RemoteBranch, String>();
+        var logs = new Reflogs(layout, actor);
+        var revisions = new Revisions(layout, db);
         for (var e : remoteHeads.entrySet()) {
             String branch = e.getKey();
             String tip = e.getValue();
-            writeRemoteRef(layout, remoteName, branch, tip);
+            writeRemoteRef(layout, revisions, logs, remoteName, branch, tip, clone ? "clone" : "fetch " + remoteName);
             if (!tip.equals(existing.get(branch))) {
                 updated.put(new RemoteBranch(layout, remoteName, branch), tip);
             }
@@ -145,7 +144,7 @@ final class Remotes {
     }
 
     static String push(Layout layout, ObjectsDb db, Remote remote, String localBranch, String destination,
-                       PushOptions options) throws IOException {
+                       PushOptions options, Identity actor) throws IOException {
         String remoteName = remote.nameIn(layout);
         Objects.requireNonNull(options, "options");
         GitFiles.branch(destination);
@@ -181,7 +180,8 @@ final class Remotes {
                 resultTip = pushLocal(resolveRemotePath(layout, remote.url()), db, destination, tip,
                         options.isForce(), useLease, expectedLease);
             }
-            writeRemoteRef(layout, remoteName, destination, tip);
+            writeRemoteRef(layout, new Revisions(layout, db), new Reflogs(layout, actor),
+                    remoteName, destination, tip, "update by push");
             if (options.isSetUpstream()) {
                 GitConfig.setUpstream(layout, localBranch, remoteName, destination);
             }
@@ -207,7 +207,7 @@ final class Remotes {
             }
             if (old == null) Branches.prepareNew(otherLayout, destination);
             LocalTransfer.copy(tip, old, localDb, otherDb);
-            ref.publish(tip + "\n");
+            new Reflogs(otherLayout, null).receive(ref, old, tip);
             return tip;
         }
     }
@@ -243,17 +243,20 @@ final class Remotes {
         return Optional.of(new BranchTracking(rb, ahead, behind));
     }
 
-    static void writeRemoteRef(Layout layout, String remoteName, String branch, String tip) throws IOException {
-        Path refFile = layout.common().resolve("refs/remotes/" + remoteName + "/" + GitFiles.branch(branch));
-        try (var lock = new Lock(refFile)) {
-            lock.publish(tip + "\n");
+    private static void writeRemoteRef(Layout layout, Revisions revisions, Reflogs logs, String remoteName,
+                                       String branch, String tip, String message) throws IOException {
+        String name = "refs/remotes/" + remoteName + "/" + GitFiles.branch(branch);
+        try (var lock = new Lock(layout.common().resolve(name))) {
+            logs.ref(lock, revisions.readRef(name, 0), tip, message);
         }
     }
 
     static void deleteRemoteRef(Layout layout, String remoteName, String branch) throws IOException {
         String fullRef = "refs/remotes/" + remoteName + "/" + GitFiles.branch(branch);
         Path loose = layout.common().resolve(fullRef);
-        deleteRefFileAndPacked(layout, fullRef, loose);
+        try (var ref = new Lock(loose)) {
+            deleteRefFileAndPacked(layout, fullRef, loose);
+        }
     }
 
     static void deleteRefFileAndPacked(Layout layout, String fullRef, Path loose) throws IOException {
@@ -279,6 +282,8 @@ final class Remotes {
                 }
             }
             Files.deleteIfExists(loose);
+            if (fullRef.startsWith("refs/heads/") || fullRef.startsWith("refs/remotes/"))
+                Files.deleteIfExists(Reflogs.path(layout, loose));
         }
     }
 

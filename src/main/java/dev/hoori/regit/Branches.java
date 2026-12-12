@@ -63,7 +63,8 @@ final class Branches {
         }
     }
 
-    static void createAt(Layout layout, String name, String targetCommitId, boolean force) throws IOException {
+    static void createAt(Layout layout, String name, String targetCommitId, boolean force, CommitRef startPoint,
+                         Identity actor) throws IOException {
         if (force) {
             checkNamespaceForExistingOrNew(layout, name);
             if (layout.tip(name) != null) layout.available(name);
@@ -72,8 +73,15 @@ final class Branches {
         }
         try (var ref = new Lock(layout.ref(name))) {
             clearEmptyRefDir(layout, name);
-            ref.publish(GitFiles.id(targetCommitId) + "\n");
+            publish(layout, new Reflogs(layout, actor), ref, name, GitFiles.id(targetCommitId), startPoint);
         }
+    }
+
+    static void publish(Layout layout, Reflogs logs, Lock ref, String name, String tip, CommitRef startPoint)
+            throws IOException {
+        String old = layout.tip(name);
+        String action = old == null ? "branch: Created from " : "branch: Reset to ";
+        logs.ref(ref, old, tip, action + Reflogs.label(startPoint));
     }
 
     static void delete(Layout layout, String name, ObjectsDb db, boolean force) throws IOException {
@@ -91,38 +99,47 @@ final class Branches {
         }
     }
 
-    static void rename(Layout layout, String oldName, String newName) throws IOException {
+    static void rename(Layout layout, String oldName, String newName, Identity actor) throws IOException {
         GitFiles.branch(oldName);
         GitFiles.branch(newName);
         if (oldName.equals(newName)) return;
-        String tip = layout.require(oldName);
         checkNew(layout, newName);
         try (var newRef = new Lock(layout.ref(newName)); var oldRef = new Lock(layout.ref(oldName))) {
             clearEmptyRefDir(layout, newName);
-            newRef.publish(tip + "\n");
-            // Update HEAD in main worktree and any linked worktree pointing to oldName
+            String tip = layout.require(oldName);
+            var logs = new Reflogs(layout, actor);
+            String message = "Branch: renamed refs/heads/" + oldName + " to refs/heads/" + newName;
+            // Acquire each affected HEAD lock and prepare its log before moving the shared branch.
+            WorkingTree.Publish rename = () -> logs.rename(oldRef, newRef, tip, message);
             String oldSymbolic = "ref: refs/heads/" + oldName;
             String newSymbolic = "ref: refs/heads/" + newName + "\n";
-            updateHeadIfMatching(layout.common().resolve("HEAD"), oldSymbolic, newSymbolic);
+            rename = withHead(layout.common().resolve("HEAD"), oldSymbolic, newSymbolic, logs, tip, message, rename);
             Path linked = layout.common().resolve("worktrees");
             if (Files.isDirectory(linked)) {
                 try (var dirs = Files.list(linked)) {
                     for (Path dir : dirs.toList()) {
-                        updateHeadIfMatching(dir.resolve("HEAD"), oldSymbolic, newSymbolic);
+                        rename = withHead(dir.resolve("HEAD"), oldSymbolic, newSymbolic, logs, tip, message, rename);
                     }
                 }
             }
+            rename.run();
             Remotes.deleteRefFileAndPacked(layout, "refs/heads/" + oldName, layout.ref(oldName));
             GitConfig.renameBranchSection(layout, oldName, newName);
         }
     }
 
-    private static void updateHeadIfMatching(Path headFile, String expected, String replacement) throws IOException {
-        if (Files.isRegularFile(headFile) && line(headFile).equals(expected)) {
+    private static WorkingTree.Publish withHead(Path headFile, String expected, String replacement, Reflogs logs,
+                                                String tip, String message, WorkingTree.Publish rename) throws IOException {
+        if (!Files.isRegularFile(headFile) || !line(headFile).equals(expected)) return rename;
+        return () -> {
             try (var lock = new Lock(headFile)) {
-                lock.publish(replacement);
+                if (!line(headFile).equals(expected)) throw new IOException("HEAD changed during branch rename");
+                logs.head(headFile, tip, tip, message, () -> {
+                    rename.run();
+                    lock.publish(replacement);
+                });
             }
-        }
+        };
     }
 
     static List<BranchInfo> infos(Layout layout, ObjectsDb db) throws IOException {

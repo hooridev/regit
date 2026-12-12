@@ -35,7 +35,8 @@ final class Replay {
                 String tip = result.write(db, who);
                 Commit commit = Revision.parse(db.read(tip, "commit")).toCommit(tip);
                 new WorkingTree(layout.root(), db).checkoutIndex(layout, ours, new ThreeWay.Outcome(merged, Map.of()),
-                        false, () -> (ref == null ? head : ref).publish(tip + "\n"));
+                        false, () -> Reflogs.advance(layout, head, ref, old, tip, who,
+                                (revert ? "revert: " : "cherry-pick: ") + commit.subject()));
                 return commit;
             }
         }

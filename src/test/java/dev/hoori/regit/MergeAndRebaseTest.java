@@ -346,16 +346,23 @@ class MergeAndRebaseTest {
 
         // 1. Start rebase with conflict -> abortRebase restores topic completely
         repo.switchBranch(topic);
+        var before = repo.reflog(topic);
         RebaseResult paused = repo.rebase(repo.branch("main"), WHO, RebaseOptions.defaults().allowConflicts());
         assertTrue(paused.isConflicted());
         assertEquals(Optional.of(t1), paused.stoppedCommit());
         assertEquals(Set.of("shared.txt"), paused.conflicts());
         assertTrue(repo.isRebaseInProgress());
         assertTrue(repo.isDetachedHead());
+        assertEquals(t2.id(), repo.reflog().getFirst().oldId());
+        assertEquals(m1.id(), repo.reflog().getFirst().newId());
+        assertEquals(before, repo.reflog(topic));
         // Native git sees rebase in progress and conflicted shared.txt!
         assertEquals("UU shared.txt", git(root, "status", "--porcelain"));
 
         repo.abortRebase();
+        assertEquals(m1.id(), repo.reflog().getFirst().oldId());
+        assertEquals(t2.id(), repo.reflog().getFirst().newId());
+        assertEquals(before, repo.reflog(topic));
         assertFalse(repo.isRebaseInProgress());
         assertFalse(repo.isDetachedHead());
         assertEquals("topic", repo.branch());
@@ -373,6 +380,11 @@ class MergeAndRebaseTest {
         repo.stage("shared.txt");
 
         RebaseResult done = repo.continueRebase(WHO);
+        assertEquals(t2.id(), repo.reflog(topic).getFirst().oldId());
+        assertEquals(m1.id(), repo.reflog().getFirst().oldId());
+        assertEquals(repo.resolve("HEAD"), repo.reflog().getFirst().newId());
+        assertEquals(repo.resolve("HEAD"), repo.reflog(topic).getFirst().newId());
+        assertEquals(t2.id(), git(root, "rev-parse", "topic@{1}"));
         assertEquals(RebaseResult.Status.COMPLETED, done.status());
         assertFalse(repo.isRebaseInProgress());
         assertFalse(repo.isDetachedHead());

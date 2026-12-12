@@ -158,7 +158,17 @@ if (head.size() >= 2) {
 }
 ```
 
-`index()` starts at zero. Each entry includes `oldId()` and `newId()`. The `target()` points to the recorded new ID, so a later update cannot change the selection. Resolving it requires the commit to still exist. Regit reads existing HEAD and branch logs. Its own ordinary ref updates do not append entries. Stash operations maintain their separate reflog.
+`index()` starts at zero. Each entry includes `oldId()` and `newId()`. The `target()` points to the recorded new ID, so a later update cannot change the selection. Resolving it requires the commit to still exist.
+
+### Recording updates
+
+Commits on a branch update both the branch log and the current worktree's HEAD log. Detached commits update only HEAD. Switching branches records the switch even when both branches point to the same commit. Renaming a branch preserves its log. Deleting a branch or pruning a remote-tracking ref removes its log.
+
+Regit records the ref changes it publishes. For example, a completed rebase records its final tip. Pausing a rebase records the detached HEAD and leaves the branch log alone until the rebase finishes. Fetching an unchanged remote tip creates no extra entry.
+
+- New HEAD and branch logs are enabled by default in a working repository and disabled in a bare repository. Set `core.logAllRefUpdates` to override the default. Existing logs continue to receive entries when creation is disabled.
+- A commit records its committer. For operations without an explicit committer, Regit uses the handle's default identity when available, then the configured Git identity, then `regit <regit@localhost>`. The receiving side of a push uses its own identity.
+- Regit appends while holding the corresponding ref lock and rolls back an append if publication fails. A crash can still interrupt a multi-file update. Stash operations maintain their own reflog. Tag logs and reflog expiration are outside this API.
 
 ## Merge-Base & Ancestry (`git merge-base`)
 

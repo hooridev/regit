@@ -29,7 +29,8 @@ final class Merges {
                 if (options.mode() == MergeOptions.Mode.NO_FF) {
                     throw new IOException("Cannot create non-fast-forward merge on unborn branch");
                 }
-                checkoutAndPublish(layout, db, trees, work, null, sourceId, () -> publishHead(head, ref, sourceId));
+                checkoutAndPublish(layout, db, trees, work, null, sourceId, () ->
+                        Reflogs.advance(layout, head, ref, old, sourceId, who, "merge " + sourceLabel + ": Fast-forward"));
                 return MergeResult.of(MergeResult.Status.FAST_FORWARD,
                         Optional.of(Revision.parse(db.read(sourceId, "commit")).toCommit(sourceId)), Set.of());
             }
@@ -43,7 +44,8 @@ final class Merges {
             // Fast-forward possible?
             boolean canFastForward = history.contains(sourceId, old);
             if (canFastForward && options.mode() != MergeOptions.Mode.NO_FF) {
-                checkoutAndPublish(layout, db, trees, work, old, sourceId, () -> publishHead(head, ref, sourceId));
+                checkoutAndPublish(layout, db, trees, work, old, sourceId, () ->
+                        Reflogs.advance(layout, head, ref, old, sourceId, who, "merge " + sourceLabel + ": Fast-forward"));
                 return MergeResult.of(MergeResult.Status.FAST_FORWARD,
                         Optional.of(Revision.parse(db.read(sourceId, "commit")).toCommit(sourceId)), Set.of());
             }
@@ -73,7 +75,8 @@ final class Merges {
 
             String tip = new Revision(trees.write(outcome.resolved()), List.of(old, sourceId),
                     who.header(), mergeMsg).write(db, who);
-            work.checkoutIndex(layout, oursMap, outcome, false, () -> publishHead(head, ref, tip));
+            work.checkoutIndex(layout, oursMap, outcome, false, () ->
+                    Reflogs.advance(layout, head, ref, old, tip, who, "merge " + sourceLabel + ": " + mergeMsg));
             return MergeResult.of(MergeResult.Status.MERGED,
                     Optional.of(Revision.parse(db.read(tip, "commit")).toCommit(tip)), Set.of());
         }
@@ -108,11 +111,6 @@ final class Merges {
         for (var e : entries.entrySet()) {
             work.materializeEntry(e.getKey(), e.getValue(), false);
         }
-    }
-
-    private static void publishHead(Lock head, Lock ref, String tip) throws IOException {
-        if (ref != null) ref.publish(tip + "\n");
-        else head.publish(tip + "\n");
     }
 
     private static void checkoutAndPublish(Layout layout, ObjectsDb db, Trees trees, WorkingTree work,

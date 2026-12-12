@@ -207,7 +207,7 @@ public final class GitHttpHandler implements HttpHandler {
             lifecycle.before(event);
             var needed = Reachable.verifiedDifference(tip, current, incoming);
             for (String id : needed) incoming.copyTo(id, objects);
-            ref.publish(tip + "\n");
+            new Reflogs(layout, null).receive(ref, current, tip);
         }
         lifecycle.after(event);
     }

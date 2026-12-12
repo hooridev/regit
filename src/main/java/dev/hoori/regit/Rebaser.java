@@ -54,10 +54,8 @@ final class Rebaser {
                 try (var head = new Lock(layout.head());
                      var ref = attached.isPresent() ? new Lock(layout.ref(attached.get())) : null) {
                     work.checkoutIndex(layout, snapshot(db, trees, origHead),
-                            new ThreeWay.Outcome(snapshot(db, trees, ontoId), Map.of()), false, () -> {
-                        if (ref != null) ref.publish(ontoId + "\n");
-                        else head.publish(ontoId + "\n");
-                    });
+                            new ThreeWay.Outcome(snapshot(db, trees, ontoId), Map.of()), false, () ->
+                                    Reflogs.advance(layout, head, ref, origHead, ontoId, who, "rebase: fast-forward"));
                 }
                 return RebaseResult.of(RebaseResult.Status.COMPLETED,
                         Optional.of(history.read(ontoId).toCommit(ontoId)), Optional.empty(), Set.of());
@@ -120,7 +118,7 @@ final class Rebaser {
                 remaining, doneLines, msgnum, total, who, true, stagedFiles, true);
     }
 
-    static void abortRebase(Layout layout, ObjectsDb db, Trees trees) throws IOException {
+    static void abortRebase(Layout layout, ObjectsDb db, Trees trees, Identity actor) throws IOException {
         if (layout.root() == null) throw new IOException("Operation requires a worktree");
         Path stateDir = layout.admin().resolve(STATE_DIR);
         if (!Files.isDirectory(stateDir)) throw new IOException("No rebase in progress");
@@ -131,10 +129,8 @@ final class Rebaser {
         String branch = headName.startsWith("refs/heads/") ? headName.substring(11) : null;
         try (var head = new Lock(layout.head());
              var ref = branch == null ? null : new Lock(layout.ref(branch))) {
-            work.abort(layout, snapshot(db, trees, origHead), () -> {
-                if (ref != null) ref.publish(origHead + "\n");
-                head.publish(ref != null ? "ref: " + headName + "\n" : origHead + "\n");
-            });
+            work.abort(layout, snapshot(db, trees, origHead), () ->
+                    finish(layout, db, head, ref, headName, origHead, actor, "rebase (abort)"));
         }
         deleteRecursive(stateDir);
     }
@@ -173,7 +169,7 @@ final class Rebaser {
                 done.add(formatTodoLine(step));
                 List<RebaseStep> rest = steps.subList(i + 1, steps.size());
                 writeRebasePauseState(layout, db, headName, origHead, ontoId, currentTip, startFiles,
-                        step, rev, outcome, done, rest, stepNum, totalSteps);
+                        step, rev, outcome, done, rest, stepNum, totalSteps, who);
                 return RebaseResult.of(RebaseResult.Status.CONFLICTED,
                         Optional.of(history.read(currentTip).toCommit(currentTip)),
                         Optional.of(step.commit()),
@@ -215,12 +211,8 @@ final class Rebaser {
              var ref = headName.startsWith("refs/heads/") ? new Lock(layout.ref(headName.substring(11))) : null) {
             work.checkoutIndex(layout, startFiles, new ThreeWay.Outcome(currentTree, Map.of()),
                     inProgress && !replayed, () -> {
-                if (ref != null) {
-                    ref.publish(finalTip + "\n");
-                    if (inProgress) head.publish("ref: " + headName + "\n");
-                } else {
-                    head.publish(finalTip + "\n");
-                }
+                if (inProgress) finish(layout, db, head, ref, headName, finalTip, who, "rebase (finish)");
+                else Reflogs.advance(layout, head, ref, origHead, finalTip, who, "rebase (finish)");
             });
             if (inProgress) deleteRecursive(layout.admin().resolve(STATE_DIR));
         }
@@ -228,15 +220,28 @@ final class Rebaser {
                 Optional.of(history.read(finalTip).toCommit(finalTip)), Optional.empty(), Set.of());
     }
 
+    /** While paused HEAD is detached and the original branch still points at its pre-rebase tip. */
+    private static void finish(Layout layout, ObjectsDb db, Lock head, Lock ref, String headName, String tip,
+                               Identity actor, String message) throws IOException {
+        var logs = new Reflogs(layout, actor);
+        String old = new Revisions(layout, db).resolveHeadOptional();
+        logs.head(old, tip, message, () -> {
+            if (ref != null) logs.ref(ref, layout.tip(headName.substring(11)), tip, message);
+            head.publish((ref == null ? tip : "ref: " + headName) + "\n");
+        });
+    }
+
     private static void writeRebasePauseState(Layout layout, ObjectsDb db,
                                               String headName, String origHead, String ontoId,
                                               String currentTip, Map<String, Entry> startFiles,
                                               RebaseStep stoppedStep, Revision stoppedRev, ThreeWay.Outcome outcome,
                                               List<String> doneLines, List<RebaseStep> remaining,
-                                              int msgnum, int total) throws IOException {
+                                              int msgnum, int total, Identity actor) throws IOException {
         var work = new WorkingTree(layout.root(), db);
         try (var head = new Lock(layout.head())) {
-            work.checkoutIndex(layout, startFiles, outcome, false, () -> {
+            var logs = new Reflogs(layout, actor);
+            String old = new Revisions(layout, db).resolveHeadOptional();
+            work.checkoutIndex(layout, startFiles, outcome, false, () -> logs.head(old, currentTip, "rebase (pause)", () -> {
                 Path stateDir = layout.admin().resolve(STATE_DIR);
                 Files.createDirectories(stateDir);
                 Files.writeString(stateDir.resolve("head-name"), headName + "\n");
@@ -256,7 +261,7 @@ final class Rebaser {
                 for (RebaseStep s : remaining) todoText.append(formatTodoLine(s)).append('\n');
                 Files.writeString(stateDir.resolve("git-rebase-todo"), todoText.toString());
                 head.publish(currentTip + "\n");
-            });
+            }));
         }
     }
 

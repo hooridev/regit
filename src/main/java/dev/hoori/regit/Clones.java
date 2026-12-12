@@ -35,7 +35,7 @@ final class Clones {
                 var db = new ObjectsDb(layout.common());
                 GitConfig.addRemote(layout, "origin", source);
                 var origin = new Remote(layout, "origin", source);
-                var fetched = Remotes.fetch(layout, db, origin, options, true);
+                var fetched = Remotes.fetch(layout, db, origin, options, true, null);
                 var files = configure(layout, db, fetched, branch);
                 try (var index = new Lock(layout.index())) {
                     new WorkingTree(root, db).checkout(Map.of(), files, Map.of(), written -> {
@@ -77,7 +77,9 @@ final class Clones {
         GitConfig.setUpstream(layout, branch, "origin", branch);
         if (heads.isEmpty()) return Map.of();
         String tip = heads.get(branch);
-        try (var ref = new Lock(layout.ref(branch))) { ref.publish(tip + "\n"); }
+        try (var head = new Lock(layout.head()); var ref = new Lock(layout.ref(branch))) {
+            Reflogs.advance(layout, head, ref, null, tip, null, "clone");
+        }
         return new Trees(db).flatten(Revision.parse(db.read(tip, "commit")).tree());
     }
 }

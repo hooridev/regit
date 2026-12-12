@@ -103,7 +103,7 @@ final class Worktrees {
 
     /** Create a linked worktree for an existing branch or detached commit. */
     static Layout create(Layout owner, ObjectsDb db, Path destination, String branchName, String commitTip,
-                         boolean detached, boolean force) throws IOException {
+                         boolean detached, boolean force, Identity actor) throws IOException {
         if (!detached && !force) owner.available(branchName);
         Path dest = destination.toAbsolutePath().normalize();
         Files.createDirectories(dest.getParent());
@@ -122,7 +122,9 @@ final class Worktrees {
             var child = new Layout(dest, admin, owner.common());
             Files.writeString(admin.resolve("commondir"), "../..\n");
             Files.writeString(admin.resolve("gitdir"), dest.resolve(".git") + "\n");
-            Files.writeString(child.head(), detached ? (commitTip + "\n") : ("ref: refs/heads/" + branchName + "\n"));
+            String head = detached ? commitTip : "ref: refs/heads/" + branchName;
+            new Reflogs(child, actor).head(null, commitTip, "worktree: created", () ->
+                    Files.writeString(child.head(), head + "\n", StandardOpenOption.CREATE_NEW));
             Path gitfile = dest.resolve(".git");
             String pointer = "gitdir: " + admin + "\n";
             try (var index = new Lock(child.index())) { // taken before checkout, see Lock.publish

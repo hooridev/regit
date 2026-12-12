@@ -65,6 +65,7 @@ final class GitFiles {
                 throw failure;
             }
         }
+        Path target() { return target; }
         void publish(String text) throws IOException { publish(text.getBytes(UTF_8)); }
         void publish(byte[] bytes) throws IOException {
             Files.write(lock, bytes);

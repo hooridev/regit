@@ -20,6 +20,28 @@ final class GitConfig {
     private GitConfig() {}
 
     static Optional<String> get(Layout layout, String key, Map<String, String> env) throws IOException {
+        return get(layout, key, env, "");
+    }
+
+    static boolean logAllRefUpdates(Layout layout) throws IOException {
+        var value = get(layout, "core.logAllRefUpdates", System.getenv(), "true");
+        if (value.isEmpty()) return layout.root() != null;
+        return switch (value.get().toLowerCase(Locale.ROOT)) {
+            case "true", "yes", "on", "1", "always" -> true;
+            case "false", "no", "off", "0", "" -> false;
+            default -> throw new IOException("Invalid core.logAllRefUpdates");
+        };
+    }
+
+    static Optional<Identity> identity(Layout layout, Map<String, String> env) throws IOException {
+        Optional<String> name = get(layout, "user.name", env).filter(v -> !v.isBlank());
+        if (name.isEmpty()) return Optional.empty();
+        Optional<String> email = get(layout, "user.email", env).filter(v -> !v.isBlank());
+        return email.map(address -> Identity.now(name.get(), address));
+    }
+
+    private static Optional<String> get(Layout layout, String key, Map<String, String> env, String valueless)
+            throws IOException {
         Objects.requireNonNull(key, "key");
         Objects.requireNonNull(env, "env");
         int firstDot = key.indexOf('.');
@@ -48,8 +70,7 @@ final class GitConfig {
                     layout.admin().resolve("config.worktree"), section, subsection, name, ctx, 0);
             if (worktreeValue != null) found = worktreeValue;
         }
-        // a valueless entry reads as "" like `git config <key>`
-        return found == null ? Optional.empty() : Optional.of(found.orElse(""));
+        return found == null ? Optional.empty() : Optional.of(found.orElse(valueless));
     }
 
     /** Read a key from {@code <common>/config} only, following includes; a valueless entry returns {@code "true"}. */

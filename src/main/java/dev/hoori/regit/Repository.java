@@ -265,11 +265,11 @@ public final class Repository {
     }
 
     Optional<Identity> configuredIdentity(Map<String, String> env) throws IOException {
-        Optional<String> name = config("user.name", env).filter(v -> !v.isBlank());
-        if (name.isEmpty()) return Optional.empty();
-        Optional<String> email = config("user.email", env).filter(v -> !v.isBlank());
-        if (email.isEmpty()) return Optional.empty();
-        return Optional.of(Identity.now(name.get(), email.get()));
+        return GitConfig.identity(layout, env);
+    }
+
+    private Identity reflogActor() {
+        return defaultAuthor == null ? null : requireAuthor();
     }
 
     private Identity requireAuthor() {
@@ -771,8 +771,9 @@ public final class Repository {
 
                 var rev = new Revision(tree, parents, resolvedAuthor, resolvedMessage);
                 String tip = rev.write(db, committer);
-                if (ref != null) ref.publish(tip + "\n");
-                else head.publish(tip + "\n");
+                String action = options.isAmend() ? "commit (amend)" : old == null ? "commit (initial)"
+                        : completingMerge ? "commit (merge)" : "commit";
+                Reflogs.advance(layout, head, ref, old, tip, committer, action + ": " + resolvedMessage);
                 if (Files.exists(mergeHeadFile)) {
                     Files.deleteIfExists(mergeHeadFile);
                     Files.deleteIfExists(mergeMsgFile);
@@ -964,7 +965,7 @@ public final class Repository {
     /** Rename a local branch by name ({@code git branch -m}). */
     public Branch renameBranch(String oldName, String newName) throws IOException {
         return change(Lifecycle.Operation.BRANCH, newName, () -> {
-            Branches.rename(layout, oldName, newName);
+            Branches.rename(layout, oldName, newName, reflogActor());
             return new Branch(layout, newName);
         });
     }
@@ -1034,7 +1035,7 @@ public final class Repository {
     public Branch createBranch(String name, CommitRef startPoint) throws IOException {
         return change(Lifecycle.Operation.BRANCH, name, () -> {
             String tip = new Revisions(layout, db).resolveCommit(startPoint);
-            Branches.createAt(layout, name, tip, false);
+            Branches.createAt(layout, name, tip, false, startPoint, reflogActor());
             return new Branch(layout, name);
         });
     }
@@ -1048,7 +1049,7 @@ public final class Repository {
     public Branch forceCreateBranch(String name, CommitRef startPoint) throws IOException {
         return change(Lifecycle.Operation.BRANCH, name, () -> {
             String tip = new Revisions(layout, db).resolveCommit(startPoint);
-            Branches.createAt(layout, name, tip, true);
+            Branches.createAt(layout, name, tip, true, startPoint, reflogActor());
             return new Branch(layout, name);
         });
     }
@@ -1122,7 +1123,7 @@ public final class Repository {
                  var currentRef = current.isPresent() ? new Lock(layout.ref(current.get())) : null) {
                 layout.available(name);
                 String oldTip = new Revisions(layout, db).resolveHeadOptional();
-                updateWork(oldTip, layout.require(name), () -> head.publish("ref: refs/heads/" + name + "\n"));
+                checkoutHead(head, null, oldTip, layout.require(name), name, null);
             }
             return null;
         });
@@ -1141,10 +1142,7 @@ public final class Repository {
             String oldTip = new Revisions(layout, db).resolveHeadOptional();
             try (var head = new Lock(layout.head()); var ref = new Lock(layout.ref(name))) {
                 Branches.clearEmptyRefDir(layout, name);
-                updateWork(oldTip, targetTip, () -> {
-                    ref.publish(targetTip + "\n");
-                    head.publish("ref: refs/heads/" + name + "\n");
-                });
+                checkoutHead(head, ref, oldTip, targetTip, name, startPoint);
             }
             return new Branch(layout, name);
         });
@@ -1166,10 +1164,7 @@ public final class Repository {
             String oldTip = new Revisions(layout, db).resolveHeadOptional();
             try (var head = new Lock(layout.head()); var ref = new Lock(layout.ref(name))) {
                 Branches.clearEmptyRefDir(layout, name);
-                updateWork(oldTip, targetTip, () -> {
-                    ref.publish(targetTip + "\n");
-                    head.publish("ref: refs/heads/" + name + "\n");
-                });
+                checkoutHead(head, ref, oldTip, targetTip, name, startPoint);
             }
             return new Branch(layout, name);
         });
@@ -1186,10 +1181,22 @@ public final class Repository {
             String targetTip = new Revisions(layout, db).resolveCommit(target);
             String oldTip = new Revisions(layout, db).resolveHeadOptional();
             try (var head = new Lock(layout.head())) {
-                updateWork(oldTip, targetTip, () -> head.publish(targetTip + "\n"));
+                checkoutHead(head, null, oldTip, targetTip, null, target);
             }
             return revision(targetTip).toCommit(targetTip);
         });
+    }
+
+    private void checkoutHead(Lock head, Lock ref, String old, String tip, String name, CommitRef startPoint)
+            throws IOException {
+        var logs = new Reflogs(layout, reflogActor());
+        String from = layout.currentBranchOptional().orElse(old);
+        String to = name == null ? Reflogs.label(startPoint) : name;
+        String next = name == null ? tip : "ref: refs/heads/" + name;
+        updateWork(old, tip, () -> logs.head(old, tip, "checkout: moving from " + from + " to " + to, () -> {
+            if (ref != null) Branches.publish(layout, logs, ref, name, tip, startPoint);
+            head.publish(next + "\n");
+        }));
     }
 
     /** Check out a revision expression in detached HEAD mode ({@code git checkout --detach <rev>}). */
@@ -1254,7 +1261,7 @@ public final class Repository {
         return change(Lifecycle.Operation.WORKTREE, name, () -> {
             try (var ref = new Lock(layout.ref(name))) {
                 String tip = layout.require(name);
-                Layout child = Worktrees.create(layout, db, destination, name, tip, false, options.isForce());
+                Layout child = Worktrees.create(layout, db, destination, name, tip, false, options.isForce(), reflogActor());
                 return new Repository(child, lifecycle, contentMerge, defaultAuthor);
             }
         });
@@ -1272,9 +1279,13 @@ public final class Repository {
             String tip = new Revisions(layout, db).resolveCommit(startPoint);
             try (var ref = new Lock(layout.ref(newBranch))) {
                 Branches.clearEmptyRefDir(layout, newBranch);
-                Layout child = Worktrees.create(layout, db, destination, newBranch, tip, false, true);
-                ref.publish(tip + "\n");
-                return new Repository(child, lifecycle, contentMerge, defaultAuthor);
+                Identity actor = reflogActor();
+                var logs = new Reflogs(layout, actor);
+                try (var entry = logs.prepareRef(ref, null, tip, "branch: Created from " + Reflogs.label(startPoint))) {
+                    Layout child = Worktrees.create(layout, db, destination, newBranch, tip, false, true, actor);
+                    entry.publish(() -> ref.publish(tip + "\n"));
+                    return new Repository(child, lifecycle, contentMerge, defaultAuthor);
+                }
             }
         });
     }
@@ -1283,7 +1294,7 @@ public final class Repository {
     public Repository addWorktreeDetached(Path destination, CommitRef target) throws IOException {
         return change(Lifecycle.Operation.WORKTREE, "HEAD", () -> {
             String tip = new Revisions(layout, db).resolveCommit(target);
-            Layout child = Worktrees.create(layout, db, destination, null, tip, true, false);
+            Layout child = Worktrees.create(layout, db, destination, null, tip, true, false, reflogActor());
             return new Repository(child, lifecycle, contentMerge, defaultAuthor);
         });
     }
@@ -1534,7 +1545,7 @@ public final class Repository {
     /** Abort a paused rebase and restore the original branch and working tree ({@code git rebase --abort}). */
     public void abortRebase() throws IOException {
         change(Lifecycle.Operation.REBASE, "--abort", true, () -> {
-            Rebaser.abortRebase(layout, db, trees);
+            Rebaser.abortRebase(layout, db, trees, reflogActor());
             return null;
         });
     }
@@ -1662,7 +1673,8 @@ public final class Repository {
     /** Fetch from a configured remote with options (e.g. {@code FetchOptions.defaults().prune()}). */
     public FetchResult fetch(Remote remote, FetchOptions options) throws IOException {
         String name = Objects.requireNonNull(remote).nameIn(layout);
-        return change(Lifecycle.Operation.FETCH, name, () -> Remotes.fetch(layout, db, remote, options).result());
+        return change(Lifecycle.Operation.FETCH, name,
+                () -> Remotes.fetch(layout, db, remote, options, false, reflogActor()).result());
     }
 
     /** Fetch all branches from a named remote (e.g. {@code "origin"}). */
@@ -1704,7 +1716,7 @@ public final class Repository {
         String localName = options.isDelete() ? "" : Objects.requireNonNull(source).nameIn(layout);
         Objects.requireNonNull(remote).nameIn(layout);
         return change(Lifecycle.Operation.PUSH, destination,
-                () -> Remotes.push(layout, db, remote, localName, destination, options));
+                () -> Remotes.push(layout, db, remote, localName, destination, options, reflogActor()));
     }
 
     /** Fetch from {@code remote} and merge its tracking branch (or same-named branch) using the default author. */
@@ -1742,7 +1754,7 @@ public final class Repository {
                     .filter(u -> u.remote().equals(remoteName))
                     .map(GitConfig.Upstream::branch)
                     .orElse(current);
-            var fetched = Remotes.fetch(layout, db, remote, fetchOptions);
+            var fetched = Remotes.fetch(layout, db, remote, fetchOptions, false, who);
             String targetId = fetched.heads().get(remoteBranchName);
             String target = remoteName + "/" + remoteBranchName;
             if (targetId == null) throw new IOException("Missing remote branch: " + target);
@@ -1769,7 +1781,7 @@ public final class Repository {
     public void deleteRemoteBranch(Remote remote, String remoteBranchName, PushOptions options) throws IOException {
         Objects.requireNonNull(remote).nameIn(layout);
         change(Lifecycle.Operation.PUSH, ":" + remoteBranchName, () -> {
-            Remotes.push(layout, db, remote, "", remoteBranchName, options.delete());
+            Remotes.push(layout, db, remote, "", remoteBranchName, options.delete(), reflogActor());
             return null;
         });
     }
@@ -1833,7 +1845,7 @@ public final class Repository {
                 if (old == null) Branches.prepareNew(other.layout, destination);
                 if (old != null && !new History(db).contains(tip, old)) throw new IOException("Non-fast-forward push");
                 LocalTransfer.copy(tip, old, db, other.db);
-                ref.publish(tip + "\n");
+                new Reflogs(other.layout, null).receive(ref, old, tip);
                 return tip;
             }
         });
