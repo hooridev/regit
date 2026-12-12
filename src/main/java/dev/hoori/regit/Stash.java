@@ -482,23 +482,11 @@ final class Stash {
         var result = new ArrayList<ReflogLine>();
         for (String raw : Files.readAllLines(logPath, UTF_8)) {
             if (raw.isEmpty()) continue;
-            result.add(parseReflogLine(raw));
+            var line = ReflogEntry.parse(raw);
+            result.add(new ReflogLine(line.oldId(), line.newId(), line.rest(), line.message(),
+                    parseReflogTimestamp(line.identityHeader())));
         }
         return result;
-    }
-
-    private static ReflogLine parseReflogLine(String line) throws IOException {
-        if (line.length() < 83 || line.charAt(40) != ' ' || line.charAt(81) != ' ') {
-            throw new IOException("Invalid stash reflog entry: " + line);
-        }
-        String oldId = GitFiles.id(line.substring(0, 40));
-        String newId = GitFiles.id(line.substring(41, 81));
-        String rest = line.substring(82);
-        int tab = rest.indexOf('\t');
-        String identityHeader = tab < 0 ? rest : rest.substring(0, tab);
-        String message = tab < 0 ? "" : rest.substring(tab + 1);
-        OffsetDateTime when = parseReflogTimestamp(identityHeader);
-        return new ReflogLine(oldId, newId, rest, message, when);
     }
 
     private static OffsetDateTime parseReflogTimestamp(String identityHeader) throws IOException {

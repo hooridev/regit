@@ -216,7 +216,7 @@ final class Staging {
         return entry == null ? null : new Index.EntryRecord(path, entry, 0, false, stat);
     }
 
-    private static Path stagingPath(WorkingTree work, String path) throws IOException {
+    static Path stagingPath(WorkingTree work, String path) throws IOException {
         Path file = work.resolve(path);
         if (work.insideNestedRepository(file.getParent())) throw new IOException("Path inside nested repository: " + path);
         return file;

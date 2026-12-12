@@ -79,6 +79,18 @@ Use `repo.unstage("src/Main.java")` or `repo.unstageAll()` to reset index entrie
 
 With a default author, `Commit applied = repo.cherryPick(topicCommit)` applies a single commit and preserves its author and message. `repo.revert(applied)` records the inverse change. Specify the one-based mainline parent for a merge commit, for example `repo.revert(mergeCommit, 1, author)`. Conflicts raise `MergeConflict` without pausing or moving HEAD.
 
+## Stage a single change
+
+For a tracked text file with unstaged edits, pass the file diff and the hunks you want to commit together. The file supplies the path and object IDs that identify the snapshot.
+
+```java
+DiffOptions options = DiffOptions.defaults().paths("src/Main.java");
+FileDiff file = repo.diff(options).files().getFirst();
+repo.stage(file, file.hunks().getFirst());
+```
+
+To undo a selection in the index, get a fresh file diff from `repo.diffStaged(options)` and pass it with the selected hunks to `repo.unstage(file, hunks)`. Both operations preserve the working file and reject stale diffs. See [partial staging](docs/content/docs/staging-and-commits.mdx#partial-staging).
+
 ## Synchronization and history
 
 ```java
@@ -101,6 +113,8 @@ For a configured remote, `repo.pull(repo.remote("origin"))` uses the upstream br
 For HTTP(S), pass a `SmartHttpRemote` constructed with the repository URI and a `java.net.http.HttpClient` to the same push and pull methods. The caller owns client authentication and TLS configuration. The transport uses Git smart HTTP v0, validates the received pack and checks the server's ref-update status. Push requires a fast-forward by default. Pull fetches an explicitly named remote branch and merges into the current branch. An empty local branch can receive its initial history via pull.
 
 `merge(source, committer, message)` fast-forwards when possible and otherwise writes a two-parent merge commit. `rebase(onto, committer)` replays a linear topic in oldest-first order, preserving original authors and messages. Both handle additions, deletions, executable bits and separated edits in UTF-8 text. By default an unresolved path raises `MergeConflict` before publishing any ref or changing the checkout. Use `MergeOptions.defaults().allowConflicts()` or `RebaseOptions.defaults().allowConflicts()` to pause with conflict markers and index stages. Pausing checks for untracked collisions before changing files. Aborting restores the affected paths while keeping unrelated unstaged edits. The default content strategy bounds its diff calculation to one million cells per side after trimming common lines.
+
+Use `repo.blame("src/Main.java")` for the commit, author and original location of each line at HEAD. Pass a `CommitRef` as the first argument to inspect another revision. Use `repo.reflog()` for this worktree's recorded HEAD updates or `repo.reflog(branch)` for a local or remote-tracking branch. See the [history examples](docs/content/docs/log-and-history.mdx).
 
 ## Host a bare repository
 
@@ -143,7 +157,7 @@ Internally, the repository facade coordinates object storage, tree/index codecs,
 - Validated on Linux with case-sensitive paths, regular files, executable mode, UTF-8 names, repository format 0, SHA-1, index v2/v3, loose and packed refs, and pack v2/v3 with OFS and REF deltas. Pack records and reconstructed delta results have a 256 MiB input limit. Staging and committing also work on a detached HEAD.
 - Staging takes literal file bytes. Attributes, clean/smudge filters, autocrlf, symlinks, submodules, sparse checkouts, partial/shallow clones and alternate object databases are outside the supported workflow. Use ordinary full repositories with trusted local metadata. Regit reads selected Git configuration and preserves internal tabs in config values as Git 2.53 does. Native hook scripts do not run.
 - Merge uses a single merge base and path-based three-way comparison. Merge rename detection, recursive merge-base synthesis and merge-preserving rebase are outside this release.
-- Named remotes support filesystem paths, smart HTTP(S) and SSH, with remote-tracking refs, upstream configuration, pruning and explicit force or force-with-lease options. General reflog maintenance is outside this version. Local ref updates and index writes use Git-style lock files and atomic file replacement. Concurrent operations that need the same lock can fail and be retried.
+- Named remotes support filesystem paths, smart HTTP(S) and SSH, with remote-tracking refs, upstream configuration, pruning and explicit force or force-with-lease options. Regit reads existing HEAD and branch reflogs and maintains the stash reflog. Ordinary ref updates do not append reflog entries. Local ref updates and index writes use Git-style lock files and atomic file replacement. Concurrent operations that need the same lock can fail and be retried.
 - Checkout checks the staged snapshot and the affected working files before replacing them. It attempts rollback on I/O failure. Publication across the index, working files and refs is a multi-file operation. Applications should reopen and inspect the repository following process termination, power loss or an ambiguous network response.
 
 ## Clean-room basis

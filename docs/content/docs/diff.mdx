@@ -24,6 +24,8 @@ Branch feature = repo.branch("feature/search");
 Diff branchDiff = repo.diff(main, feature);
 ```
 
+For [partial staging](/docs/staging-and-commits#partial-staging), select hunks from an unstaged `FileDiff`. To undo staged hunks, select them from a fresh staged diff.
+
 ## Output Formats & Quick Checks
 
 Every `Diff` object exposes both structured Java models and Git-compatible text formatters:

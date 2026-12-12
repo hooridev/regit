@@ -315,6 +315,23 @@ public final class Repository {
         return revision(id).toCommit(id);
     }
 
+    /** Read this worktree's existing HEAD reflog, newest first. Missing logs produce an empty list. */
+    public List<ReflogEntry> reflog() throws IOException {
+        return ReflogEntry.read(layout.admin().resolve("logs/HEAD"));
+    }
+
+    /** Read a local branch's existing reflog shared by all worktrees of its repository. */
+    public List<ReflogEntry> reflog(Branch branch) throws IOException {
+        return ReflogEntry.read(layout.common().resolve("logs/refs/heads/" + GitFiles.branch(branch.nameIn(layout))));
+    }
+
+    /** Read a remote-tracking branch's existing reflog. */
+    public List<ReflogEntry> reflog(RemoteBranch branch) throws IOException {
+        String ref = branch.refNameIn(layout);
+        GitFiles.path(ref);
+        return ReflogEntry.read(layout.common().resolve("logs/" + ref));
+    }
+
     /** Walk commit history from {@code HEAD} in Git's default reverse-chronological order. */
     public List<Commit> log() throws IOException { return log(Log.of()); }
 
@@ -350,6 +367,20 @@ public final class Repository {
         var result = new ArrayList<CommitDiff>(commits.size());
         for (Commit c : commits) result.add(new CommitDiff(c, engine.diffCommitAgainstParent(c, options)));
         return Collections.unmodifiableList(result);
+    }
+
+    /** Attribute the committed lines at HEAD, leaving index and worktree changes out of the result. */
+    public List<BlameLine> blame(String path) throws IOException { return blame(CommitRef.of("HEAD"), path); }
+
+    public List<BlameLine> blame(Path path) throws IOException { return blame(CommitRef.of("HEAD"), path); }
+
+    /** Attribute each line at a commit, following merge parents and unambiguous text renames. */
+    public List<BlameLine> blame(CommitRef from, String path) throws IOException {
+        return new Blame(layout, db).lines(from, Layout.normalizeRelativePath(path, false));
+    }
+
+    public List<BlameLine> blame(CommitRef from, Path path) throws IOException {
+        return blame(from, layout.repoPath(path));
     }
 
     /** Trace the evolution of lines {@code [startLine..endLine]} (1-based, inclusive) in {@code path} ({@code git log -L}). */
@@ -507,6 +538,23 @@ public final class Repository {
         for (Path p : Objects.requireNonNull(paths)) normalized.add(layout.repoPath(p));
         change(Lifecycle.Operation.STAGE, String.join(", ", normalized), true, () -> {
             new Staging(layout, db).stagePaths(normalized);
+            return null;
+        });
+    }
+
+    /** Stage selected text hunks from {@link #diff()}. The file and index must still match the diff. */
+    public void stage(FileDiff file, DiffHunk... hunks) throws IOException {
+        changeHunks(file, List.of(hunks), false);
+    }
+
+    /** Undo selected text hunks from {@link #diffStaged()} in the index, preserving working files. */
+    public void unstage(FileDiff file, DiffHunk... hunks) throws IOException {
+        changeHunks(file, List.of(hunks), true);
+    }
+
+    private void changeHunks(FileDiff file, List<DiffHunk> hunks, boolean reverse) throws IOException {
+        change(reverse ? Lifecycle.Operation.UNSTAGE : Lifecycle.Operation.STAGE, file.path(), true, () -> {
+            HunkStaging.apply(layout, db, working(), file, hunks, reverse);
             return null;
         });
     }

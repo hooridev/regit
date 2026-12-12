@@ -73,6 +73,12 @@ final class ObjectsDb {
         }
     }
 
+    static String blobId(byte[] data) {
+        var sha = digest();
+        sha.update(("blob " + data.length + "\0").getBytes(US_ASCII));
+        return HEX.formatHex(sha.digest(data));
+    }
+
     String put(String type, byte[] data) throws IOException {
         byte[] header = (type + " " + data.length + "\0").getBytes(US_ASCII);
         var sha = digest();

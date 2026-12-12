@@ -1,6 +1,6 @@
 ---
 title: Log, Search & Merge-Base
-description: Traverse history, filter commits, search code changes (-S / -L), and compute common ancestors.
+description: Search commits, trace line authorship, inspect reflogs and compute common ancestors.
 ---
 
 ## Simple Log Queries (`git log`)
@@ -122,6 +122,43 @@ for (LineLogEntry step : evolution) {
 // Or start from an explicit CommitRef
 List<LineLogEntry> fromRelease = repo.logLines(repo.getCommit("v1.0"), "src/Parser.java", 1, 20);
 ```
+
+## Line authorship
+
+`blame` returns one `BlameLine` per committed line in file order. The default revision is HEAD, so edits in the index or working tree are excluded.
+
+```java title="Blame.java"
+for (BlameLine line : repo.blame("src/Parser.java")) {
+    System.out.printf("%d %s %s (%s at line %d)%n",
+        line.lineNumber(), line.commit().shortId(), line.author().name(),
+        line.originalPath(), line.originalLine());
+}
+
+List<BlameLine> release = repo.blame(repo.getCommit("v1.0"), Path.of("src/Parser.java"));
+```
+
+Both line numbers start at one. `content()` preserves the original line ending, if present. Attribution follows merge parents for regular UTF-8 text files. A deleted file and an added file count as a rename when each is the other's unique best match at 50% similarity or higher. Exact matches take priority. Copies are treated as new files.
+
+Repeated lines can have several equally valid matches. In those cases the original commit, path or line number can differ from native Git.
+
+## Reflogs
+
+`reflog()` reads this worktree's HEAD updates, newest first. Local and remote-tracking branch logs are shared across worktrees. A missing log yields an empty list.
+
+```java title="Reflog.java"
+List<ReflogEntry> head = repo.reflog();
+List<ReflogEntry> local = repo.reflog(repo.branch("main"));
+List<ReflogEntry> remote = repo.reflog(repo.remoteBranch("origin", "main"));
+
+if (head.size() >= 2) {
+    ReflogEntry previous = head.get(1);
+    Commit commit = repo.getCommit(previous.target());
+    System.out.println(previous.actor().name() + " " + previous.message());
+    System.out.println(commit.subject());
+}
+```
+
+`index()` starts at zero. Each entry includes `oldId()` and `newId()`. The `target()` points to the recorded new ID, so a later update cannot change the selection. Resolving it requires the commit to still exist. Regit reads existing HEAD and branch logs. Its own ordinary ref updates do not append entries. Stash operations maintain their separate reflog.
 
 ## Merge-Base & Ancestry (`git merge-base`)
 

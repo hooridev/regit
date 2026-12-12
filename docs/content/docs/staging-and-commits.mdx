@@ -1,6 +1,6 @@
 ---
 title: Status, Staging & Commits
-description: Inspect working tree status, stage files with -A/-u/-N, and create commits with -a, --amend, and --fixup.
+description: Inspect status, stage files or selected hunks, undo staged changes and create commits.
 ---
 
 ## Checking Status (`git status`)
@@ -91,6 +91,26 @@ repo.stageIntentToAdd(Path.of("docs/notes.md"));
 <Callout type="warn" title="Atomic ignore protection on explicit staging">
   If any new path passed to `stage(...)` or `stageIntentToAdd(...)` is excluded by `.gitignore`, the call fails atomically with an `IOException` before writing any blobs or modifying the index.
 </Callout>
+
+## Partial staging
+
+Use `diff()` to select edits from the working file and `diffStaged()` to select edits already in the index. This example starts with a tracked text file that has unstaged changes and a clean index.
+
+```java title="StageHunks.java"
+DiffOptions options = DiffOptions.defaults().paths("src/Main.java");
+FileDiff file = repo.diff(options).files().getFirst();
+repo.stage(file, file.hunks().getFirst());
+
+// Undo the selection without changing the working file.
+FileDiff staged = repo.diffStaged(options).files().getFirst();
+repo.unstage(staged, staged.hunks().getFirst());
+```
+
+Pass all selected hunks for a file in one call, for example `repo.stage(file, first, third)`. Use `options.contextLines(0)` to separate nearby changes with fewer lines of context. Check for empty file and hunk lists before offering a selection.
+
+The `FileDiff` identifies the path, object IDs and modes. Staging checks the index and working file. Unstaging checks HEAD and the index. If either side has changed, the operation throws `IOException` and leaves the index intact. Refresh the diff after each operation. An empty selection, a duplicate hunk or a hunk outside the supplied diff raises `IllegalArgumentException`.
+
+Hunk selection works on regular UTF-8 text files and preserves separate executable-bit changes. Use `stageIntentToAdd` to include a new file in `diff()`. Use whole paths for binary files, renames and mode-only changes.
 
 ## Unstage and restore
 

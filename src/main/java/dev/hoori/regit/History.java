@@ -378,7 +378,7 @@ final class History {
         }
     }
 
-    private Map<String, Entry> treeEntries(String treeId) throws IOException {
+    Map<String, Entry> treeEntries(String treeId) throws IOException {
         var cached = trees.get(treeId);
         if (cached == null) {
             cached = Trees.entries(db.read(treeId, "tree"));
