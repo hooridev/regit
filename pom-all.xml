@@ -1,0 +1,13 @@
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>dev.hoori.regit</groupId>
+  <artifactId>regit-build</artifactId>
+  <version>1</version>
+  <packaging>pom</packaging>
+  <modules>
+    <module>.</module>
+    <module>regit-ssh</module>
+  </modules>
+  <!-- The aggregator shares its base directory with the core JAR. Keep its clean goal separate. -->
+  <build><directory>${project.basedir}/target/reactor</directory></build>
+</project>

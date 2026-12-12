@@ -43,6 +43,26 @@ public final class Repository {
         return new Repository(Layout.init(directory, branch, true), DEFAULT, ContentMerge.text(), null);
     }
 
+    /** Clone a filesystem repository into a new or empty directory and track its default branch. */
+    public static Repository cloneFrom(Path source, Path destination) throws IOException {
+        return cloneFrom(source.toAbsolutePath().normalize().toString(), destination);
+    }
+
+    /** Clone all branches and tags. Check out the remote's default branch. */
+    public static Repository cloneFrom(String source, Path destination) throws IOException {
+        return cloneFrom(source, destination, FetchOptions.defaults());
+    }
+
+    /** Clone using the same HTTP or SSH transport options as fetch. */
+    public static Repository cloneFrom(String source, Path destination, FetchOptions options) throws IOException {
+        return Clones.cloneFrom(source, destination, null, options);
+    }
+
+    /** Select a specific branch to check out while retaining all remote-tracking branches. */
+    public static Repository cloneFrom(String source, Path destination, String branch, FetchOptions options) throws IOException {
+        return Clones.cloneFrom(source, destination, Objects.requireNonNull(branch), options);
+    }
+
     public static Repository open(Path directory) throws IOException {
         return new Repository(Layout.open(directory), DEFAULT, ContentMerge.text(), null);
     }
@@ -487,6 +507,54 @@ public final class Repository {
         for (Path p : Objects.requireNonNull(paths)) normalized.add(layout.repoPath(p));
         change(Lifecycle.Operation.STAGE, String.join(", ", normalized), true, () -> {
             new Staging(layout, db).stagePaths(normalized);
+            return null;
+        });
+    }
+
+    /** Restore selected index entries from HEAD, leaving working files alone. */
+    public void unstage(String... paths) throws IOException { unstagePaths(normalizeFilePathStrings(paths)); }
+    public void unstage(Path... paths) throws IOException { unstagePaths(normalizeFilePaths(paths)); }
+
+    private void unstagePaths(List<String> paths) throws IOException {
+        if (paths.isEmpty()) throw new IOException("Specify paths or use unstageAll()");
+        unstageIndex(paths);
+    }
+
+    /** Reset the entire index to HEAD, or clear it before the first commit. */
+    public void unstageAll() throws IOException { unstageIndex(List.of()); }
+
+    private void unstageIndex(List<String> paths) throws IOException {
+        change(Lifecycle.Operation.UNSTAGE, paths.isEmpty() ? "--all" : String.join(", ", paths), true, () -> {
+            working();
+            Restore.unstage(layout, db, snapshot(new Revisions(layout, db).resolveHeadOptional()), paths);
+            return null;
+        });
+    }
+
+    /** Discard selected worktree edits, restoring files from the index. */
+    public void restore(String... paths) throws IOException { restorePaths(null, normalizeFilePathStrings(paths)); }
+    public void restore(Path... paths) throws IOException { restorePaths(null, normalizeFilePaths(paths)); }
+
+    /** Restore selected working files from a commit without changing the index. */
+    public void restoreFrom(CommitRef source, String... paths) throws IOException {
+        restorePaths(Objects.requireNonNull(source), normalizeFilePathStrings(paths));
+    }
+
+    public void restoreFrom(CommitRef source, Path... paths) throws IOException {
+        restorePaths(Objects.requireNonNull(source), normalizeFilePaths(paths));
+    }
+
+    public void restoreFrom(String revision, String... paths) throws IOException {
+        restoreFrom(CommitRef.of(revision), paths);
+    }
+
+    public void restoreFrom(String revision, Path... paths) throws IOException {
+        restoreFrom(CommitRef.of(revision), paths);
+    }
+
+    private void restorePaths(CommitRef source, List<String> paths) throws IOException {
+        change(Lifecycle.Operation.RESTORE, String.join(", ", paths), true, () -> {
+            Restore.restore(layout, working(), source == null ? null : snapshot(resolve(source)), paths);
             return null;
         });
     }
@@ -1248,6 +1316,32 @@ public final class Repository {
         return normalized;
     }
 
+    /** Apply one commit to HEAD, preserving its author and message. Conflicts leave the checkout unchanged. */
+    public Commit cherryPick(CommitRef target) throws IOException { return cherryPick(target, requireAuthor()); }
+    public Commit cherryPick(String revision) throws IOException { return cherryPick(CommitRef.of(revision)); }
+    public Commit cherryPick(String revision, Identity who) throws IOException { return cherryPick(CommitRef.of(revision), who); }
+    public Commit cherryPick(CommitRef target, Identity who) throws IOException { return cherryPick(target, 0, who); }
+    public Commit cherryPick(CommitRef target, int mainline) throws IOException { return cherryPick(target, mainline, requireAuthor()); }
+
+    /** Select a one-based mainline parent for a merge commit, or zero for a non-merge. */
+    public Commit cherryPick(CommitRef target, int mainline, Identity who) throws IOException {
+        return change(Lifecycle.Operation.CHERRY_PICK, target.toString(), () ->
+                Replay.apply(layout, db, trees, contentMerge, target, mainline, who, false));
+    }
+
+    /** Record a new commit undoing one change. Conflicts leave the checkout unchanged. */
+    public Commit revert(CommitRef target) throws IOException { return revert(target, requireAuthor()); }
+    public Commit revert(String revision) throws IOException { return revert(CommitRef.of(revision)); }
+    public Commit revert(String revision, Identity who) throws IOException { return revert(CommitRef.of(revision), who); }
+    public Commit revert(CommitRef target, Identity who) throws IOException { return revert(target, 0, who); }
+    public Commit revert(CommitRef target, int mainline) throws IOException { return revert(target, mainline, requireAuthor()); }
+
+    /** Select a one-based mainline parent for a merge commit, or zero for a non-merge. */
+    public Commit revert(CommitRef target, int mainline, Identity who) throws IOException {
+        return change(Lifecycle.Operation.REVERT, target.toString(), () ->
+                Replay.apply(layout, db, trees, contentMerge, target, mainline, who, true));
+    }
+
     /** Merge the currently checked-out branch of another worktree using the default author and default message. */
     public MergeResult merge(Repository source) throws IOException {
         return merge(source, requireAuthor());
@@ -1570,6 +1664,11 @@ public final class Repository {
         return pull(remote, requireAuthor(), FetchOptions.defaults(), MergeOptions.defaults());
     }
 
+    /** Fetch with the supplied transport and merge using the default author. */
+    public MergeResult pull(Remote remote, FetchOptions options) throws IOException {
+        return pull(remote, requireAuthor(), options, MergeOptions.defaults());
+    }
+
     /** Fetch from {@code remote} and merge using {@link MergeOptions} and the default author (e.g. {@code --ff-only}). */
     public MergeResult pull(Remote remote, MergeOptions mergeOptions) throws IOException {
         return pull(remote, requireAuthor(), FetchOptions.defaults(), mergeOptions);
@@ -1615,17 +1714,26 @@ public final class Repository {
 
     /** Delete {@code remoteBranchName} on {@code remote} ({@code git push <remote> --delete <branch>}). */
     public void deleteRemoteBranch(Remote remote, String remoteBranchName) throws IOException {
+        deleteRemoteBranch(remote, remoteBranchName, PushOptions.defaults());
+    }
+
+    /** Delete a branch using the supplied transport and optional lease. */
+    public void deleteRemoteBranch(Remote remote, String remoteBranchName, PushOptions options) throws IOException {
         Objects.requireNonNull(remote).nameIn(layout);
         change(Lifecycle.Operation.PUSH, ":" + remoteBranchName, () -> {
-            Remotes.push(layout, db, remote, "", remoteBranchName, PushOptions.defaults().delete());
+            Remotes.push(layout, db, remote, "", remoteBranchName, options.delete());
             return null;
         });
     }
 
     /** Delete a {@link RemoteBranch} on its remote ({@code git push <remote> --delete <branch>}). */
     public void deleteRemoteBranch(RemoteBranch remoteBranch) throws IOException {
+        deleteRemoteBranch(remoteBranch, PushOptions.defaults());
+    }
+
+    public void deleteRemoteBranch(RemoteBranch remoteBranch, PushOptions options) throws IOException {
         Objects.requireNonNull(remoteBranch).refNameIn(layout);
-        deleteRemoteBranch(remote(remoteBranch.remote()), remoteBranch.branch());
+        deleteRemoteBranch(remote(remoteBranch.remote()), remoteBranch.branch(), options);
     }
 
     /** Push the current branch to a smart HTTP remote with options. */

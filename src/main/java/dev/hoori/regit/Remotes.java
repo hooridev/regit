@@ -2,7 +2,6 @@ package dev.hoori.regit;
 
 import java.io.IOException;
 import java.net.URI;
-import java.net.http.HttpClient;
 import java.nio.file.*;
 import java.util.*;
 import static dev.hoori.regit.GitFiles.Lock;
@@ -85,32 +84,44 @@ final class Remotes {
         return tips;
     }
 
+    record Refs(Map<String, String> heads, String defaultBranch, Map<String, String> tags) {}
+
     /** Pull needs the exact advertised tips, including branches whose tracking ref did not change. */
-    record Fetch(FetchResult result, Map<String, String> heads) {}
+    record Fetch(FetchResult result, Map<String, String> heads, String defaultBranch) {}
 
     static Fetch fetch(Layout layout, ObjectsDb db, Remote remote, FetchOptions options) throws IOException {
+        return fetch(layout, db, remote, options, false);
+    }
+
+    static Fetch fetch(Layout layout, ObjectsDb db, Remote remote, FetchOptions options, boolean clone) throws IOException {
         String remoteName = remote.nameIn(layout);
         Objects.requireNonNull(options, "options");
         Map<String, String> existing = trackingTips(layout, remoteName);
-        Map<String, String> remoteHeads;
-
-        if (remote.isHttp()) {
-            HttpClient client = options.httpClient() != null ? options.httpClient() : HttpClient.newHttpClient();
-            var http = new SmartHttpRemote(URI.create(remote.url()), client);
-            remoteHeads = http.fetchAll(existing, db);
-        } else {
-            Path remotePath = resolveRemotePath(layout, remote.url());
-            Layout otherLayout = Layout.open(remotePath);
-            ObjectsDb otherDb = new ObjectsDb(otherLayout.common());
-            remoteHeads = new TreeMap<>();
-            for (String branch : Branches.names(otherLayout)) {
-                String tip = otherLayout.tip(branch);
-                if (tip == null) continue;
-                remoteHeads.put(branch, tip);
-                LocalTransfer.copy(tip, existing.get(branch), otherDb, db);
+        Refs refs;
+        if (remote.isHttp() || remote.isSsh()) {
+            try (var connection = options.transport().open(remote)) {
+                refs = connection.fetchAll(existing, db, clone);
             }
+        } else {
+            Layout source = Layout.open(resolveRemotePath(layout, remote.url()));
+            var sourceDb = new ObjectsDb(source.common());
+            var heads = new TreeMap<String, String>();
+            for (String branch : Branches.names(source)) {
+                String tip = source.tip(branch);
+                if (tip == null) continue;
+                heads.put(branch, tip);
+                if (!clone) LocalTransfer.copy(tip, existing.get(branch), sourceDb, db);
+            }
+            var tags = new TreeMap<String, String>();
+            if (clone) {
+                var revisions = new Revisions(source, sourceDb);
+                for (String tag : Tags.names(source)) tags.put(tag, revisions.readRef("refs/tags/" + tag, 0));
+                for (String id : Reachable.cloneObjects(heads.values(), tags.values(), sourceDb)) sourceDb.copyTo(id, db);
+            }
+            refs = new Refs(heads, clone ? source.currentBranchOptional().orElse(null) : null, tags);
         }
-
+        for (var tag : refs.tags().entrySet()) Tags.create(layout, tag.getKey(), tag.getValue());
+        var remoteHeads = refs.heads();
         var updated = new LinkedHashMap<RemoteBranch, String>();
         for (var e : remoteHeads.entrySet()) {
             String branch = e.getKey();
@@ -130,7 +141,7 @@ final class Remotes {
                 }
             }
         }
-        return new Fetch(new FetchResult(remote, updated, pruned), remoteHeads);
+        return new Fetch(new FetchResult(remote, updated, pruned), remoteHeads, refs.defaultBranch());
     }
 
     static String push(Layout layout, ObjectsDb db, Remote remote, String localBranch, String destination,
@@ -151,10 +162,10 @@ final class Remotes {
 
         String resultTip;
         if (options.isDelete()) {
-            if (remote.isHttp()) {
-                HttpClient client = options.httpClient() != null ? options.httpClient() : HttpClient.newHttpClient();
-                new SmartHttpRemote(URI.create(remote.url()), client)
-                        .deleteBranch(destination, useLease, expectedLease);
+            if (remote.isHttp() || remote.isSsh()) {
+                try (var connection = options.transport().open(remote)) {
+                    connection.deleteBranch(destination, useLease, expectedLease);
+                }
             } else {
                 deleteRemoteBranchLocal(resolveRemotePath(layout, remote.url()), destination, useLease, expectedLease);
             }
@@ -162,10 +173,10 @@ final class Remotes {
             resultTip = null;
         } else {
             String tip = layout.require(localBranch);
-            if (remote.isHttp()) {
-                HttpClient client = options.httpClient() != null ? options.httpClient() : HttpClient.newHttpClient();
-                resultTip = new SmartHttpRemote(URI.create(remote.url()), client)
-                        .push(destination, tip, db, options.isForce(), useLease, expectedLease);
+            if (remote.isHttp() || remote.isSsh()) {
+                try (var connection = options.transport().open(remote)) {
+                    resultTip = connection.push(destination, tip, db, options.isForce(), useLease, expectedLease);
+                }
             } else {
                 resultTip = pushLocal(resolveRemotePath(layout, remote.url()), db, destination, tip,
                         options.isForce(), useLease, expectedLease);
@@ -188,11 +199,11 @@ final class Remotes {
             String old = otherLayout.tip(destination);
             if (useLease) {
                 if (!Objects.equals(old, expectedLease)) {
-                    throw new IOException("Stale remote ref (force-with-lease): expected "
+                    throw new RemoteException(RemoteException.Reason.STALE_LEASE, "Stale remote ref (force-with-lease): expected "
                             + Objects.toString(expectedLease, "<absent>") + ", found " + Objects.toString(old, "<absent>"));
                 }
             } else if (!force && old != null && !new History(localDb).contains(tip, old)) {
-                throw new IOException("Non-fast-forward push");
+                throw new RemoteException(RemoteException.Reason.NON_FAST_FORWARD, "Non-fast-forward push");
             }
             if (old == null) Branches.prepareNew(otherLayout, destination);
             LocalTransfer.copy(tip, old, localDb, otherDb);
@@ -210,7 +221,7 @@ final class Remotes {
             String old = otherLayout.tip(destination);
             if (old == null) throw new IOException("Missing remote branch: " + destination);
             if (useLease && !old.equals(expectedLease)) {
-                throw new IOException("Stale remote ref (force-with-lease): expected "
+                throw new RemoteException(RemoteException.Reason.STALE_LEASE, "Stale remote ref (force-with-lease): expected "
                         + Objects.toString(expectedLease, "<absent>") + ", found " + old);
             }
             deleteRefFileAndPacked(otherLayout, "refs/heads/" + destination, otherLayout.ref(destination));
@@ -272,6 +283,7 @@ final class Remotes {
     }
 
     private static Path resolveRemotePath(Layout layout, String url) {
+        if (url.startsWith("file:")) return Path.of(URI.create(url));
         Path p = Path.of(url);
         if (p.isAbsolute()) return p;
         Path base = layout.root() != null ? layout.root() : layout.common();

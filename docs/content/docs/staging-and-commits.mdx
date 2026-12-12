@@ -92,6 +92,19 @@ repo.stageIntentToAdd(Path.of("docs/notes.md"));
   If any new path passed to `stage(...)` or `stageIntentToAdd(...)` is excluded by `.gitignore`, the call fails atomically with an `IOException` before writing any blobs or modifying the index.
 </Callout>
 
+## Unstage and restore
+
+Choose which copy to change. Unstaging updates the index and preserves working files. Restoring replaces working files and preserves the index.
+
+```java title="RestoreFiles.java"
+repo.unstage("src/Main.java");                   // reset the index entry to HEAD
+repo.unstageAll();                               // clear the index on an unborn branch
+repo.restore(Path.of("src/Main.java"));          // discard unstaged edits
+repo.restoreFrom(repo.getCommit("v1"), "src");   // use a different source tree
+```
+
+These methods take literal paths, including directories. A missing tracked file can be restored. A tracked file absent from the source commit is removed from the working tree. Unknown paths or untracked files that would be overwritten cause the operation to fail. For an unresolved index entry, use `checkoutOurs`, `checkoutTheirs` or an explicit source commit.
+
 ## Creating Commits (`git commit`)
 
 Configure a default identity once via `repo.withAuthor("Alix", "alix@example.org")` — or pass an explicit `Identity` (using `Identity.now(name, email)` or a fixed timestamp) per call. Pass `(author, committer)` only when author and committer differ.

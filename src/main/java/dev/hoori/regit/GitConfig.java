@@ -267,6 +267,8 @@ final class GitConfig {
         validateRemoteName(name);
         Objects.requireNonNull(url, "url");
         if (url.isBlank()) throw new IOException("Remote URL must not be blank");
+        if (url.startsWith("http://") || url.startsWith("https://")) SmartHttpRemote.parse(url);
+        else if (SshRemote.matches(url)) SshRemote.parse(url);
         Path file = layout.common().resolve("config");
         try (var lock = new Lock(file)) {
             List<Section> sections = parse(file);

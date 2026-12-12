@@ -22,7 +22,19 @@ Repository opened = Repository.open(Path.of("/tmp/demo"))
 boolean isBare = opened.isBare();
 ```
 
-### Reading Git Config & Identity
+## Cloning a repository
+
+Clone a filesystem repository, a `file://` URL or a smart HTTP(S) or SSH remote into a new or empty directory. The result is a working repository with `origin`, all advertised remote branches and tags, and a local branch tracking the selected upstream.
+
+```java title="Clone.java"
+Repository local = Repository.cloneFrom(Path.of("/srv/app.git"), Path.of("app"));
+Repository remote = Repository.cloneFrom("https://git.example.org/team/app.git",
+    Path.of("release-copy"), "release", FetchOptions.defaults());
+```
+
+Omit the branch to use the remote's default. If the remote has branches but no usable default, select a branch explicitly. Empty repositories keep their unborn branch name when available and otherwise start on `main`. See [remote authentication](/docs/remotes-and-hosting) for transport options.
+
+## Reading Git Config & Identity
 
 Read effective configuration values across global (`$XDG_CONFIG_HOME/git/config`, `~/.gitconfig`), repository, and worktree config (`config.worktree` when `extensions.worktreeConfig` is enabled), or resolve the configured `user.name` and `user.email` into an `Identity`. `[include]` and `[includeIf]` (`gitdir:`, `gitdir/i:`, and `onbranch:`) directives are followed; other conditions are skipped. System config and `GIT_CONFIG_*` environment variables are not read:
 
